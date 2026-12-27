@@ -71,7 +71,11 @@ pub struct MediaEventWatcher {
 }
 
 impl MediaEventWatcher {
-    pub async fn new(notify: Arc<Notify>, topology_changed: Arc<AtomicBool>) -> Result<Self> {
+    pub async fn new(
+        notify: Arc<Notify>,
+        topology_changed: Arc<AtomicBool>,
+        cover_changed: Arc<AtomicBool>,
+    ) -> Result<Self> {
         let operation = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()?;
         let manager = bounded(async { operation.await }).await?;
 
@@ -137,11 +141,13 @@ impl MediaEventWatcher {
             };
             let media_token = {
                 let notify = Arc::clone(&notify);
+                let cover_changed = Arc::clone(&cover_changed);
                 session
                     .MediaPropertiesChanged(&TypedEventHandler::<
                         GlobalSystemMediaTransportControlsSession,
                         MediaPropertiesChangedEventArgs,
                     >::new(move |_, _| {
+                        cover_changed.store(true, Ordering::Release);
                         notify.notify_one();
                         Ok(())
                     }))
@@ -186,8 +192,11 @@ impl Drop for MediaEventWatcher {
     }
 }
 
+/// `known` is the state whose cover is still valid; decoding the same image on
+/// every poll is wasted work, so its track is returned without a thumbnail.
 pub async fn read_media(
     selected_source: Option<&str>,
+    known: Option<&MediaState>,
 ) -> Result<(Vec<SessionSummary>, Option<MediaState>)> {
     let operation = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()?;
     let manager = bounded(async { operation.await }).await?;
@@ -278,7 +287,7 @@ pub async fn read_media(
     let media = match chosen {
         Some(index) => {
             let (session, properties) = &available[index];
-            Some(read_session(session, properties).await?)
+            Some(read_session(session, properties, known).await?)
         }
         None => None,
     };
@@ -288,6 +297,7 @@ pub async fn read_media(
 async fn read_session(
     session: &GlobalSystemMediaTransportControlsSession,
     properties: &GlobalSystemMediaTransportControlsSessionMediaProperties,
+    known: Option<&MediaState>,
 ) -> Result<MediaState> {
     let source_app = session.SourceAppUserModelId()?.to_string_lossy();
     let timeline = session.GetTimelineProperties().ok();
@@ -317,14 +327,7 @@ async fn read_session(
     );
     let can_seek = controls.IsPlaybackPositionEnabled().unwrap_or(false);
     let timeline_available = timeline.is_some() && (duration_ms > 0 || raw_position_ms > 0);
-    let thumbnail_data_url =
-        tokio::time::timeout(Duration::from_millis(500), read_thumbnail(properties))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .flatten();
-
-    Ok(MediaState {
+    let mut media = MediaState {
         session_id: source_app.clone(),
         source_app,
         title: properties.Title()?.to_string_lossy(),
@@ -335,7 +338,8 @@ async fn read_session(
         sampled_at_ms: now_ms,
         playback_rate,
         status: status_name(status).into(),
-        thumbnail_data_url,
+        thumbnail_data_url: None,
+        cover_key: None,
         timeline_available,
         position_estimated: false,
         capabilities: PlaybackCapabilities {
@@ -345,7 +349,18 @@ async fn read_session(
             can_skip_previous: controls.IsPreviousEnabled().unwrap_or(false),
             can_seek,
         },
-    })
+    };
+    let cover_known =
+        known.is_some_and(|known| known.thumbnail_data_url.is_some() && media.same_track_as(known));
+    if !cover_known {
+        media.thumbnail_data_url =
+            tokio::time::timeout(Duration::from_millis(500), read_thumbnail(properties))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten();
+    }
+    Ok(media)
 }
 
 fn read_playback_type(
@@ -853,14 +868,14 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires an interactive Windows media session"]
     async fn inspect_live_windows_media_sessions() {
-        let (sessions, media) = read_media(None).await.expect("GSMTC read failed");
+        let (sessions, media) = read_media(None, None).await.expect("GSMTC read failed");
         println!("eligible sessions: {sessions:#?}");
         println!(
             "automatically selected source: {:?}",
             media.as_ref().map(|item| item.source_app.as_str())
         );
         for source in sessions.iter().map(|session| session.source_app.as_str()) {
-            let (_, selected) = read_media(Some(source))
+            let (_, selected) = read_media(Some(source), None)
                 .await
                 .expect("selected GSMTC read failed");
             let selected = selected.expect("eligible session was not selectable");

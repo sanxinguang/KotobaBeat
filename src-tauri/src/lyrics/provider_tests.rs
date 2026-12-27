@@ -45,6 +45,7 @@ impl FixtureServer {
             netease_search: format!("{base}/netease/search"),
             netease_lyric: format!("{base}/netease/lyric"),
             qq_search: format!("{base}/qq/search"),
+            qq_detail: format!("{base}/qq/detail"),
             qq_lyric: format!("{base}/qq/lyric"),
             musicbrainz: format!("{base}/musicbrainz"),
             public_user_agent: Some("KotobaBeat-tests/0.1.0 (https://fixture.invalid)".into()),
@@ -133,7 +134,7 @@ fn track() -> TrackIdentity {
 #[test]
 fn candidate_metadata_has_no_provider_disclaimer() {
     let netease = serde_json::json!({"id": 1, "name": "架空の歌"});
-    let qq = serde_json::json!({"songmid": "test", "songname": "架空の歌"});
+    let qq = serde_json::json!({"mid": "test", "name": "架空の歌"});
     for (provider, song) in [(Provider::Netease, netease), (Provider::Qq, qq)] {
         let candidate = candidate_metadata(provider, &song).unwrap();
         assert!(candidate.warnings.is_empty());
@@ -217,7 +218,11 @@ async fn qq_accepts_jsonp_base64_and_html_entities() {
     let server = FixtureServer::new(vec![
         route(
             "/qq/search",
-            r#"MusicJsonCallback({"code":0,"data":{"song":{"list":[{"songmid":"abc","songname":"架空の歌","singer":[{"name":"架空歌手"}],"interval":200,"albummid":"cover"}]}}});"#,
+            r#"MusicJsonCallback({"code":0,"data":{"song":{"count":2,"itemlist":[{"mid":"abc","name":"架空の歌","singer":"架空歌手"},{"mid":"def","name":"架空の歌","singer":"別の歌手"}]}}});"#,
+        ),
+        route(
+            "/qq/detail",
+            r#"{"code":0,"req_0":{"code":0,"data":{"track_info":{"mid":"abc","name":"架空の歌","singer":[{"name":"架空歌手"}],"interval":200,"album":{"mid":"cover","name":"架空アルバム"}}}},"req_1":{"code":404,"data":{"track_info":{"mid":"","name":""}}}}"#,
         ),
         route(
             "/qq/lyric",
@@ -233,10 +238,23 @@ async fn qq_accepts_jsonp_base64_and_html_entities() {
     )
     .await
     .unwrap();
-    assert_eq!(result.candidates.len(), 1, "{result:?}");
-    assert_eq!(result.candidates[0].lines[0].text, "架空の空");
-    assert_eq!(result.candidates[0].lines[1].text, "風 & 音");
-    assert!(matches!(result.candidates[0].sync_type, SyncType::Line));
+    assert_eq!(result.candidates.len(), 2, "{result:?}");
+    let found = |id: &str| {
+        result
+            .candidates
+            .iter()
+            .find(|candidate| candidate.provider_track_id == id)
+            .unwrap()
+    };
+    assert_eq!(found("abc").lines[0].text, "架空の空");
+    assert_eq!(found("abc").lines[1].text, "風 & 音");
+    assert!(matches!(found("abc").sync_type, SyncType::Line));
+    assert_eq!(found("abc").duration_ms, 200_000);
+    assert_eq!(found("abc").album, "架空アルバム");
+    assert!(found("abc").artwork_url.as_ref().unwrap().contains("cover"));
+    // A missing detail record leaves the suggestion available for a manual choice.
+    assert_eq!(found("def").artist, "別の歌手");
+    assert_eq!(found("def").duration_ms, 0);
 }
 
 #[tokio::test]
@@ -274,7 +292,10 @@ async fn global_deadline_keeps_an_available_source_when_another_hangs() {
         },
         route("/netease/search", NETEASE_SEARCH),
         route("/netease/lyric", NETEASE_LYRIC),
-        route("/qq/search", r#"{"code":0,"data":{"song":{"totalnum":0}}}"#),
+        route(
+            "/qq/search",
+            r#"{"code":0,"data":{"song":{"count":0,"itemlist":[]}}}"#,
+        ),
     ]);
     let started = Instant::now();
     let result = search_round(
@@ -519,5 +540,14 @@ async fn inspect_live_lyrics_providers() {
         result.candidates.len(),
         result.warnings
     );
+    for candidate in &result.candidates {
+        println!(
+            "{}: duration_ms={}, lines={}, score={:.3}",
+            candidate.provider,
+            candidate.duration_ms,
+            candidate.lines.len(),
+            candidate.score
+        );
+    }
     assert!(started.elapsed() < Duration::from_secs(6));
 }

@@ -1,9 +1,10 @@
 use crate::{
     deepseek,
-    models::{LineAnalysis, LyricsDocument, PublicSettings},
+    lyrics::lrc::is_annotation,
+    models::{LineAnalysis, LyricLine, LyricsDocument, PublicSettings},
 };
 use anyhow::{anyhow, Context, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
@@ -26,7 +27,7 @@ impl Database {
         Self::from_connection(Connection::open_in_memory()?)
     }
 
-    fn from_connection(connection: Connection) -> Result<Self> {
+    fn from_connection(mut connection: Connection) -> Result<Self> {
         connection.busy_timeout(Duration::from_secs(2))?;
         connection.execute_batch(
             r#"
@@ -73,6 +74,7 @@ impl Database {
             );
             "#,
         )?;
+        migrate_track_offsets(&mut connection)?;
         Ok(Self {
             connection: Mutex::new(connection),
         })
@@ -115,19 +117,24 @@ impl Database {
 
     pub fn lyrics_for_track(&self, track_key: &str) -> Result<Option<LyricsDocument>> {
         let connection = self.connection()?;
-        let json = connection
+        let row = connection
             .query_row(
-                "SELECT lyrics_cache.document_json
+                "SELECT lyrics_cache.document_json, track_mapping.offset_ms
                  FROM track_mapping
                  JOIN lyrics_cache USING(cache_key)
                  WHERE track_mapping.track_key = ?1",
                 [track_key],
-                |row| row.get::<_, String>(0),
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
             )
             .optional()?;
         // Treat a malformed cache entry as a miss so online/manual fallback is
         // still usable. Do not delete the user's data automatically.
-        Ok(json.and_then(|value| serde_json::from_str(&value).ok()))
+        Ok(row.and_then(|(json, offset_ms)| {
+            let mut document: LyricsDocument = serde_json::from_str(&json).ok()?;
+            // Players sharing one document still have their own latency.
+            document.offset_ms = offset_ms;
+            Some(document)
+        }))
     }
 
     pub fn save_lyrics(&self, track_key: &str, document: &LyricsDocument) -> Result<()> {
@@ -161,11 +168,12 @@ impl Database {
             params![document.cache_key, json],
         )?;
         transaction.execute(
-            "INSERT INTO track_mapping(track_key, cache_key) VALUES(?1, ?2)
+            "INSERT INTO track_mapping(track_key, cache_key, offset_ms) VALUES(?1, ?2, ?3)
              ON CONFLICT(track_key) DO UPDATE SET
                 cache_key = excluded.cache_key,
+                offset_ms = excluded.offset_ms,
                 updated_at = CURRENT_TIMESTAMP",
-            params![track_key, document.cache_key],
+            params![track_key, document.cache_key, document.offset_ms],
         )?;
         transaction.commit()?;
         Ok(())
@@ -199,109 +207,46 @@ impl Database {
         Ok(())
     }
 
-    /// Resolve analyses against the current document, including safe promotion
-    /// of the old provider-specific cache. Only the current line IDs escape to
-    /// the UI, so stale rows cannot make an incomplete song appear complete.
+    /// Resolve analyses against the current document. Lines without a row from
+    /// the current prompt fall back to an older one, marked `outdated`. Only the
+    /// current line IDs escape to the UI, so stale rows cannot make an
+    /// incomplete song appear complete.
     pub fn load_document_analyses(
         &self,
         document: &LyricsDocument,
         model: &str,
         learning_level: &str,
     ) -> Result<Vec<LineAnalysis>> {
+        let keys = deepseek::line_analysis_cache_keys(document, model, learning_level);
         let mut connection = self.connection()?;
         let transaction = connection.transaction()?;
-        // Prefer running this before save_lyrics replaces a freshly rematched
-        // document. Retained legacy metadata also permits lazy migration of
-        // other model profiles later. Never infer source text from an ID index.
-        let song_scope = deepseek::song_analysis_scope(document);
-        let matches_document = |old: &LyricsDocument| {
-            deepseek::song_analysis_scope(old) == song_scope
-                && old.lines.len() == document.lines.len()
-                && old
-                    .lines
-                    .iter()
-                    .zip(&document.lines)
-                    .all(|(a, b)| a.text == b.text)
-        };
-        let current_original = transaction
-            .query_row(
-                "SELECT document_json FROM lyrics_cache WHERE cache_key = ?1",
-                [&document.cache_key],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            .and_then(|json| serde_json::from_str::<LyricsDocument>(&json).ok())
-            .filter(matches_document);
-        let retained_original = transaction.query_row(
-            "SELECT document_json FROM legacy_lyrics_documents WHERE cache_key = ?1 AND song_scope = ?2",
-            params![document.cache_key, song_scope],
-            |row| row.get::<_, String>(0),
-        ).optional()?.and_then(|json| serde_json::from_str::<LyricsDocument>(&json).ok())
-            .filter(matches_document);
-        let legacy_key = deepseek::analysis_cache_key(document, model, learning_level);
-        let mut analyses = Vec::new();
-        for (index, line) in document.lines.iter().enumerate() {
-            let context_key =
-                deepseek::line_analysis_cache_key(document, index, model, learning_level);
-            let cached = transaction
-                .query_row(
-                    "SELECT analysis_json FROM analysis_context_cache WHERE context_key = ?1",
-                    [&context_key],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?
-                .and_then(|json| decode_analysis(&json));
-            let context_hit = cached.is_some();
-            let legacy = if cached.is_none() {
-                let mut found = None;
-                for original in [current_original.as_ref(), retained_original.as_ref()]
-                    .into_iter()
-                    .flatten()
-                {
-                    let old = &original.lines[index];
-                    found = transaction.query_row(
-                        "SELECT analysis_json FROM analysis_cache WHERE cache_key = ?1 AND line_id = ?2",
-                        params![legacy_key, old.id],
-                        |row| row.get::<_, String>(0),
-                    ).optional()?.and_then(|json| decode_analysis(&json))
-                        .filter(|analysis| analysis.line_id == old.id);
-                    if found.is_some() {
-                        break;
-                    }
-                }
-                found
-            } else {
-                None
-            };
-            let Some(mut analysis) = cached.or(legacy) else {
-                continue;
-            };
-            analysis.line_id = line.id.clone();
-            // Old annotation defects should degrade just the ruby, never the
-            // usable translation or the whole cache.
-            if analysis
-                .furigana
-                .iter()
-                .map(|s| s.text.as_str())
-                .collect::<String>()
-                != line.text
-            {
-                analysis.furigana.clear();
-            }
-            if !context_hit {
-                transaction.execute(
-                    "INSERT INTO analysis_context_cache(context_key, analysis_json) VALUES(?1, ?2)
-                     ON CONFLICT(context_key) DO UPDATE SET analysis_json = excluded.analysis_json,
-                         updated_at = CURRENT_TIMESTAMP",
-                    params![context_key, serde_json::to_string(&analysis)?],
-                )?;
-            }
-            analyses.push(analysis);
+        let mut found = Vec::with_capacity(keys.len());
+        for key in &keys {
+            found.push(context_row(&transaction, key)?);
+        }
+        let missing: Vec<usize> = (0..found.len())
+            .filter(|index| found[*index].is_none() && !is_annotation(&document.lines[*index].text))
+            .collect();
+        if !missing.is_empty() {
+            load_outdated_rows(
+                &transaction,
+                document,
+                model,
+                learning_level,
+                &missing,
+                &mut found,
+            )?;
         }
         transaction.commit()?;
-        Ok(analyses)
+        Ok(document
+            .lines
+            .iter()
+            .zip(found)
+            .filter_map(|(line, analysis)| Some(bind_to_line(analysis?, line)))
+            .collect())
     }
 
+    #[cfg(test)]
     pub fn save_document_analysis(
         &self,
         document: &LyricsDocument,
@@ -309,25 +254,37 @@ impl Database {
         learning_level: &str,
         analysis: &LineAnalysis,
     ) -> Result<()> {
-        let Some(index) = document
-            .lines
-            .iter()
-            .position(|line| line.id == analysis.line_id)
-        else {
-            return Err(anyhow!("分析结果不属于当前歌词"));
-        };
-        if analysis.translation_zh.trim().is_empty() {
-            return Err(anyhow!("分析结果没有有效译文"));
+        let rows = std::slice::from_ref(analysis);
+        self.save_document_analyses(document, model, learning_level, rows)
+    }
+
+    /// One transaction per finished batch, not one disk sync per line.
+    pub fn save_document_analyses(
+        &self,
+        document: &LyricsDocument,
+        model: &str,
+        learning_level: &str,
+        analyses: &[LineAnalysis],
+    ) -> Result<()> {
+        let keys = deepseek::line_analysis_cache_keys(document, model, learning_level);
+        let mut rows = Vec::with_capacity(analyses.len());
+        for analysis in analyses {
+            let index = document
+                .lines
+                .iter()
+                .position(|line| line.id == analysis.line_id)
+                .context("分析结果不属于当前歌词")?;
+            if analysis.translation_zh.trim().is_empty() {
+                return Err(anyhow!("分析结果没有有效译文"));
+            }
+            rows.push((&keys[index], analysis));
         }
-        let context_key = deepseek::line_analysis_cache_key(document, index, model, learning_level);
-        let json = serde_json::to_string(analysis)?;
-        let connection = self.connection()?;
-        connection.execute(
-            "INSERT INTO analysis_context_cache(context_key, analysis_json) VALUES(?1, ?2)
-             ON CONFLICT(context_key) DO UPDATE SET analysis_json = excluded.analysis_json,
-                 updated_at = CURRENT_TIMESTAMP",
-            params![context_key, json],
-        )?;
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction()?;
+        for (key, analysis) in rows {
+            store_context_row(&transaction, key, analysis)?;
+        }
+        transaction.commit()?;
         Ok(())
     }
 
@@ -342,11 +299,161 @@ impl Database {
     }
 }
 
+/// Offsets used to live in the document, which several players can share.
+fn migrate_track_offsets(connection: &mut Connection) -> Result<()> {
+    const HAS_COLUMN: &str =
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('track_mapping') WHERE name = 'offset_ms')";
+    if connection.query_row(HAS_COLUMN, [], |row| row.get(0))? {
+        return Ok(());
+    }
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Another instance may have migrated while this one waited for the lock.
+    if !transaction.query_row(HAS_COLUMN, [], |row| row.get::<_, bool>(0))? {
+        transaction.execute_batch(
+            "ALTER TABLE track_mapping ADD COLUMN offset_ms INTEGER NOT NULL DEFAULT 0;
+             UPDATE track_mapping SET offset_ms = COALESCE((
+                SELECT CASE WHEN json_valid(document_json)
+                    THEN CAST(json_extract(document_json, '$.offsetMs') AS INTEGER) END
+                FROM lyrics_cache WHERE lyrics_cache.cache_key = track_mapping.cache_key
+             ), 0);",
+        )?;
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
+fn context_row(transaction: &Transaction, key: &str) -> Result<Option<LineAnalysis>> {
+    let json = transaction
+        .prepare_cached("SELECT analysis_json FROM analysis_context_cache WHERE context_key = ?1")?
+        .query_row([key], |row| row.get::<_, String>(0))
+        .optional()?;
+    Ok(json.and_then(|json| decode_analysis(&json)))
+}
+
+fn store_context_row(transaction: &Transaction, key: &str, analysis: &LineAnalysis) -> Result<()> {
+    transaction
+        .prepare_cached(
+            "INSERT INTO analysis_context_cache(context_key, analysis_json) VALUES(?1, ?2)
+             ON CONFLICT(context_key) DO UPDATE SET analysis_json = excluded.analysis_json,
+                 updated_at = CURRENT_TIMESTAMP",
+        )?
+        .execute(params![key, serde_json::to_string(analysis)?])?;
+    Ok(())
+}
+
+fn bind_to_line(mut analysis: LineAnalysis, line: &LyricLine) -> LineAnalysis {
+    analysis.line_id = line.id.clone();
+    // Old annotation defects should degrade just the ruby, never the usable
+    // translation or the whole cache.
+    let ruby: String = analysis.furigana.iter().map(|s| s.text.as_str()).collect();
+    if ruby != line.text {
+        analysis.furigana.clear();
+    }
+    analysis
+}
+
+/// Fill `missing` lines from the newest older prompt that has them, promoting rows of the
+/// even older provider-specific table on the way.
+fn load_outdated_rows(
+    transaction: &Transaction,
+    document: &LyricsDocument,
+    model: &str,
+    learning_level: &str,
+    missing: &[usize],
+    found: &mut [Option<LineAnalysis>],
+) -> Result<()> {
+    let keys = deepseek::previous_line_analysis_cache_keys(document, model, learning_level);
+    let outdated = |mut analysis: LineAnalysis| {
+        analysis.outdated = true;
+        analysis
+    };
+    let mut unresolved = Vec::new();
+    for &index in missing {
+        for version in &keys {
+            found[index] = context_row(transaction, &version[index])?.map(outdated);
+            if found[index].is_some() {
+                break;
+            }
+        }
+        if found[index].is_none() {
+            unresolved.push(index);
+        }
+    }
+    let legacy_key = deepseek::analysis_cache_key(document, model, learning_level);
+    let has_legacy: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM analysis_cache WHERE cache_key = ?1)",
+        [&legacy_key],
+        |row| row.get(0),
+    )?;
+    if unresolved.is_empty() || !has_legacy {
+        return Ok(());
+    }
+    // Prefer running this before save_lyrics replaces a freshly rematched
+    // document. Retained legacy metadata also permits lazy migration of other
+    // model profiles later. Never infer source text from an ID index.
+    let song_scope = deepseek::song_analysis_scope(document);
+    let matches_document = |old: &LyricsDocument| {
+        deepseek::song_analysis_scope(old) == song_scope
+            && old.lines.len() == document.lines.len()
+            && old
+                .lines
+                .iter()
+                .zip(&document.lines)
+                .all(|(a, b)| a.text == b.text)
+    };
+    let current_original = transaction
+        .query_row(
+            "SELECT document_json FROM lyrics_cache WHERE cache_key = ?1",
+            [&document.cache_key],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    let retained_original = transaction
+        .query_row(
+            "SELECT document_json FROM legacy_lyrics_documents WHERE cache_key = ?1 AND song_scope = ?2",
+            params![document.cache_key, song_scope],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    let originals: Vec<LyricsDocument> = [current_original, retained_original]
+        .into_iter()
+        .flatten()
+        .filter_map(|json| serde_json::from_str(&json).ok())
+        .filter(matches_document)
+        .collect();
+    let legacy_keys = keys.last().context("缺少旧版缓存键")?;
+    for index in unresolved {
+        for original in &originals {
+            let old_id = &original.lines[index].id;
+            let legacy = transaction
+                .query_row(
+                    "SELECT analysis_json FROM analysis_cache WHERE cache_key = ?1 AND line_id = ?2",
+                    params![legacy_key, old_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|json| decode_analysis(&json))
+                .filter(|analysis| &analysis.line_id == old_id);
+            if let Some(analysis) = legacy {
+                let analysis = bind_to_line(analysis, &document.lines[index]);
+                store_context_row(transaction, &legacy_keys[index], &analysis)?;
+                found[index] = Some(outdated(analysis));
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn decode_analysis(json: &str) -> Option<LineAnalysis> {
     serde_json::from_str::<LineAnalysis>(json)
         .ok()
         .filter(|analysis| {
             !analysis.line_id.is_empty() && !analysis.translation_zh.trim().is_empty()
+        })
+        .map(|mut analysis| {
+            deepseek::normalize_study_notes(&mut analysis);
+            analysis
         })
 }
 
@@ -414,6 +521,70 @@ mod tests {
                 .save_document_analysis(document, MODEL, LEVEL, &analysis(document, index))
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn players_sharing_a_document_keep_separate_offsets() {
+        let (_directory, database) = database();
+        let mut first = document("君の声");
+        first.offset_ms = 700;
+        database.save_lyrics("player-a", &first).unwrap();
+        let mut second = first.clone();
+        second.offset_ms = 0;
+        database.save_lyrics("player-b", &second).unwrap();
+        let offset = |key| database.lyrics_for_track(key).unwrap().unwrap().offset_ms;
+        assert_eq!((offset("player-a"), offset("player-b")), (700, 0));
+    }
+
+    #[test]
+    fn offsets_saved_by_an_older_version_survive_the_migration() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("old.sqlite3");
+        let mut old = document("君の声");
+        old.offset_ms = -300;
+        {
+            let database = Database::open(&path).unwrap();
+            database.save_lyrics("track", &old).unwrap();
+            let connection = database.connection().unwrap();
+            connection
+                .execute_batch(
+                    "ALTER TABLE track_mapping DROP COLUMN offset_ms;
+                     INSERT INTO lyrics_cache(cache_key, document_json) VALUES('bad', 'broken');
+                     INSERT INTO track_mapping(track_key, cache_key) VALUES('bad', 'bad');",
+                )
+                .unwrap();
+        }
+        for _ in 0..2 {
+            let database = Database::open(&path).unwrap();
+            let saved = database.lyrics_for_track("track").unwrap().unwrap();
+            assert_eq!(saved.offset_ms, -300);
+            assert!(database.lyrics_for_track("bad").unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn older_prompt_rows_stay_visible_until_replaced() {
+        let (_directory, database) = database();
+        let doc = document("作词 : 甲\n君の声\n聞こえる");
+        let versions = deepseek::previous_line_analysis_cache_keys(&doc, MODEL, LEVEL);
+        // One line per older prompt version.
+        let keys = [&versions[0][0], &versions[0][1], &versions[1][2]];
+        {
+            let mut connection = database.connection().unwrap();
+            let transaction = connection.transaction().unwrap();
+            for (index, key) in keys.into_iter().enumerate() {
+                store_context_row(&transaction, key, &analysis(&doc, index)).unwrap();
+            }
+            transaction.commit().unwrap();
+        }
+        let load = || database.load_document_analyses(&doc, MODEL, LEVEL).unwrap();
+        assert_eq!(load().len(), 2);
+        assert!(load().iter().all(|row| row.outdated));
+        database
+            .save_document_analysis(&doc, MODEL, LEVEL, &analysis(&doc, 1))
+            .unwrap();
+        let states: Vec<_> = load().iter().map(|row| row.outdated).collect();
+        assert_eq!(states, vec![false, true]);
     }
 
     #[test]

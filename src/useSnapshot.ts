@@ -1,9 +1,41 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useState } from "react";
 import { demoCandidateSnapshot, demoSnapshot } from "./demo";
-import { commands, isTauri, onSnapshot } from "./tauri";
+import { commands, isTauri, onMedia, onSnapshot } from "./tauri";
 import type { AppSnapshot, LyricLine } from "./types";
-import { anchorPlayback, extrapolateAnchoredPosition, findActiveLine } from "./utils";
+import {
+  anchorPlayback,
+  extrapolateAnchoredPosition,
+  findActiveLine,
+  withoutRepeatedStructure,
+  type PlaybackAnchor
+} from "./utils";
 import { connectSnapshots } from "./snapshotConnection";
+
+/** Re-renders only the calling component, so keep callers small. */
+export function usePlaybackPosition(anchor: PlaybackAnchor, intervalMs: number): number {
+  const [now, setNow] = useState(() => performance.now());
+  useEffect(() => {
+    setNow(performance.now());
+    if (!anchor.playing) return;
+    const timer = window.setInterval(() => setNow(performance.now()), intervalMs);
+    return () => window.clearInterval(timer);
+  }, [anchor, intervalMs]);
+  return extrapolateAnchoredPosition(anchor, now);
+}
+
+/** The cover is fetched once per image rather than sent with every update. */
+function useCover(key: string | null | undefined): string | null {
+  const [cover, setCover] = useState<{ key: string; url: string } | null>(null);
+  useEffect(() => {
+    if (!key || !isTauri()) return;
+    let cancelled = false;
+    void commands.cover(key)
+      .then((url) => { if (!cancelled && url) setCover({ key, url }); })
+      .catch(() => { /* The placeholder remains until the next cover. */ });
+    return () => { cancelled = true; };
+  }, [key]);
+  return key && cover?.key === key ? cover.url : null;
+}
 
 export function useSnapshot() {
   const [snapshot, setSnapshot] = useState<AppSnapshot>(
@@ -22,39 +54,57 @@ export function useSnapshot() {
         ? demoCandidateSnapshot
         : demoSnapshot
   );
-  const [now, setNow] = useState(performance.now());
+  const [activeLine, setActiveLine] = useState<LyricLine | null>(null);
   const [connectionError, setConnectionError] = useState<string | null>(null);
-
-  useEffect(() => {
-    // 20 Hz keeps line changes visually aligned without repainting the full
-    // three-column interface on every animation frame; no timer while idle.
-    setNow(performance.now());
-    if (snapshot.media?.status !== "playing") return;
-    const timer = window.setInterval(() => setNow(performance.now()), 50);
-    return () => window.clearInterval(timer);
-  }, [snapshot.media?.status]);
+  const { media, lyrics, analyses: allAnalyses } = snapshot;
+  const cover = useCover(media?.coverKey);
 
   useEffect(() => {
     if (!isTauri()) return;
     const disconnect = connectSnapshots(
-      { snapshot: commands.snapshot, subscribe: onSnapshot },
+      {
+        snapshot: commands.snapshot,
+        revision: commands.revision,
+        subscribe: onSnapshot,
+        subscribeMedia: onMedia
+      },
       setSnapshot,
       setConnectionError
     );
     return disconnect;
   }, []);
 
-  const playbackAnchor = useMemo(
-    () => anchorPlayback(snapshot.media, Date.now(), performance.now()),
-    [snapshot.media]
+  const playback = useMemo(
+    () => anchorPlayback(media, Date.now(), performance.now()),
+    [media]
   );
-  const positionMs = extrapolateAnchoredPosition(playbackAnchor, now);
 
-  const activeLine = useMemo<LyricLine | null>(() => {
-    const lyrics = snapshot.lyrics;
-    if (!lyrics) return null;
-    return findActiveLine(lyrics.lines, positionMs, lyrics.offsetMs);
-  }, [positionMs, snapshot.lyrics]);
+  // Checked at 20 Hz to stay aligned with the music, but state (and therefore
+  // the interface) changes only when another line becomes active.
+  useLayoutEffect(() => {
+    const update = () => setActiveLine(
+      lyrics
+        ? findActiveLine(lyrics.lines, extrapolateAnchoredPosition(playback, performance.now()), lyrics.offsetMs)
+        : null
+    );
+    update();
+    if (!playback.playing || !lyrics) return;
+    const timer = window.setInterval(update, 50);
+    return () => window.clearInterval(timer);
+  }, [playback, lyrics]);
 
-  return { snapshot, setSnapshot, positionMs, activeLine, connectionError };
+  const analyses = useMemo(
+    () => withoutRepeatedStructure(lyrics?.lines ?? [], allAnalyses),
+    [lyrics, allAnalyses]
+  );
+  const displayed = useMemo<AppSnapshot>(
+    () => ({
+      ...snapshot,
+      analyses,
+      media: media?.coverKey ? { ...media, thumbnailDataUrl: cover } : media
+    }),
+    [snapshot, analyses, media, cover]
+  );
+
+  return { snapshot: displayed, setSnapshot, playback, activeLine, connectionError };
 }

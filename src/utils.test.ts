@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
-import type { LyricLine, MediaState } from "./types";
-import { anchorPlayback, extrapolateAnchoredPosition, extrapolatePosition, findActiveLine } from "./utils";
+import type { LineAnalysis, LyricLine, MediaState } from "./types";
+import {
+  anchorPlayback, extrapolateAnchoredPosition, extrapolatePosition, findActiveLine,
+  readingAddsNothing, withoutRepeatedStructure
+} from "./utils";
 
 const lines: LyricLine[] = [
   { id: "a", startMs: 0, endMs: 1000, text: "a", words: [] },
@@ -47,6 +50,25 @@ describe("lyric synchronization", () => {
     expect(extrapolateAnchoredPosition(seek, 800)).toBe(10_400);
     const paused = anchorPlayback({ ...media, status: "paused" }, 100_100, 50);
     expect(extrapolateAnchoredPosition(paused, 800)).toBe(1_000);
+  });
+
+  it("explains noun modifiers once per song unless a line has nothing else", () => {
+    const row = (...patterns: string[]) =>
+      ({ grammarPoints: patterns.map((pattern) => ({ pattern })) } as LineAnalysis);
+    const source = { a: row("连体修饰", "〜たら"), b: row("〜ても", "连体修饰"), c: row("连体修饰") };
+    const shown = withoutRepeatedStructure(lines, source);
+    const patterns = (id: string) => shown[id].grammarPoints.map((point) => point.pattern);
+    expect(patterns("a")).toEqual(["连体修饰", "〜たら"]);
+    expect(patterns("b")).toEqual(["〜ても"]);
+    expect(patterns("c")).toEqual(["连体修饰"]);
+    expect(source.b.grammarPoints).toHaveLength(2);
+    expect(shown.a).toBe(source.a);
+  });
+
+  it("hides readings that only repeat a kana word", () => {
+    expect(readingAddsNothing("レコード", "れこーど")).toBe(true);
+    expect(readingAddsNothing("まぶしい", "まぶしい")).toBe(true);
+    expect(readingAddsNothing("季節", "きせつ")).toBe(false);
   });
 
   it("clamps malformed positions and tolerates missing rates without NaN propagation", () => {

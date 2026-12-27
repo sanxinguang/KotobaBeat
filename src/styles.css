@@ -227,6 +227,13 @@ button:disabled {
   will-change: auto;
 }
 
+/* Hold the current frame instead of repainting large blurs for silence. */
+.playback-idle .ambient-background,
+.playback-idle .ambient-color-field::before,
+.playback-idle .ambient-orb {
+  animation-play-state: paused;
+}
+
 .titlebar {
   height: 46px;
   display: flex;
@@ -607,6 +614,24 @@ button:disabled {
   border-radius: 999px;
   color: rgba(255, 255, 255, 0.38);
   font-size: 9px;
+}
+
+.lyrics-replace {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 7px;
+  border: 0;
+  border-radius: 6px;
+  color: rgba(255, 255, 255, 0.45);
+  background: transparent;
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.lyrics-replace:hover {
+  color: rgba(255, 255, 255, 0.8);
+  background: rgba(255, 255, 255, 0.07);
 }
 
 .sync-adjuster {
@@ -1021,6 +1046,10 @@ button.primary {
   text-align: center;
 }
 
+.level-n5 {
+  background: #b9dfc4;
+}
+
 .level-n3 {
   background: #cdb8e9;
 }
@@ -1056,6 +1085,49 @@ button.primary {
   background: rgba(255, 255, 255, 0.06);
   font-family: inherit;
   font-size: 9px;
+}
+
+.vocabulary-list ul {
+  margin: 0 0 9px;
+  padding: 4px 14px;
+  border: 1px solid rgba(255, 255, 255, 0.075);
+  border-radius: 13px;
+  background: rgba(255, 255, 255, 0.032);
+  list-style: none;
+}
+
+.vocabulary-list li {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 9px 0;
+}
+
+.vocabulary-list li + li {
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.vocabulary-list .level-tag {
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.vocabulary-list strong {
+  font-size: 13px;
+}
+
+.word-reading,
+.word-class {
+  margin-left: 7px;
+  color: rgba(255, 255, 255, 0.54);
+  font-size: 10px;
+}
+
+.vocabulary-list p {
+  margin: 3px 0 0;
+  color: rgba(255, 255, 255, 0.7);
+  font-size: 11px;
+  line-height: 1.6;
 }
 
 .muted-copy {

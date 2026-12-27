@@ -1,4 +1,4 @@
-import type { LyricLine, MediaState } from "./types";
+import type { LineAnalysis, LyricLine, MediaState } from "./types";
 
 export function extrapolatePosition(media: MediaState | null | undefined, now: number) {
   if (!media) return 0;
@@ -9,6 +9,35 @@ export function extrapolatePosition(media: MediaState | null | undefined, now: n
       ? Math.max(0, now - media.sampledAtMs) * playbackRate(media.playbackRate)
       : 0;
   return Math.min(duration, position + elapsed);
+}
+
+/**
+ * Lyrics modify nouns with verbs all the time. Explain that structure where the
+ * song first uses it, and later only on lines with no other grammar to show.
+ */
+export function withoutRepeatedStructure(
+  lines: LyricLine[],
+  analyses: Record<string, LineAnalysis>
+): Record<string, LineAnalysis> {
+  const structure = "连体修饰";
+  const result = { ...analyses };
+  let explained = false;
+  for (const { id } of lines) {
+    const points = analyses[id]?.grammarPoints ?? [];
+    if (!points.some((point) => point.pattern === structure)) continue;
+    if (explained && points.length > 1) {
+      result[id] = { ...analyses[id], grammarPoints: points.filter((point) => point.pattern !== structure) };
+    }
+    explained = true;
+  }
+  return result;
+}
+
+/** Katakana words need no reading: it would only repeat them in hiragana. */
+export function readingAddsNothing(word: string, reading: string): boolean {
+  const hiragana = (text: string) =>
+    text.replace(/[ァ-ヶ]/g, (kana) => String.fromCharCode(kana.charCodeAt(0) - 0x60));
+  return hiragana(word) === hiragana(reading);
 }
 
 const finiteNonnegative = (value: number) => Number.isFinite(value) ? Math.max(0, value) : 0;

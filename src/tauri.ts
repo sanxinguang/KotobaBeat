@@ -1,11 +1,13 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { AppSnapshot, PublicSettings, SettingsPatch } from "./types";
+import type { AppSnapshot, MediaTick, PublicSettings, SettingsPatch } from "./types";
 
 export const isTauri = () => "__TAURI_INTERNALS__" in window;
 
 export const commands = {
   snapshot: () => invoke<AppSnapshot>("get_snapshot"),
+  revision: () => invoke<number>("get_revision"),
+  cover: (key: string) => invoke<string | null>("get_cover", { key }),
   selectSession: (sourceApp?: string | null) =>
     invoke<void>("select_session", { sourceApp: sourceApp ?? null }),
   togglePlayPause: () => invoke<void>("toggle_play_pause"),
@@ -36,4 +38,8 @@ export const commands = {
 
 export function onSnapshot(callback: (snapshot: AppSnapshot) => void) {
   return listen<AppSnapshot>("state://snapshot", (event) => callback(event.payload));
+}
+
+export function onMedia(callback: (tick: MediaTick) => void) {
+  return listen<MediaTick>("state://media", (event) => callback(event.payload));
 }

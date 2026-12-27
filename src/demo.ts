@@ -33,21 +33,14 @@ const analyses: Record<string, LineAnalysis> = {
     grammarPoints: [
       {
         surface: "昨日より",
-        pattern: "N より",
+        pattern: "N より（比较）",
         level: "N4",
         meaningZh: "比……；以……为比较基准",
         explanationZh: "用「より」标记比较的基准，歌词中省略了后续明确的比较对象。",
         conjugation: null
-      },
-      {
-        surface: "少しだけ",
-        pattern: "数量词 + だけ",
-        level: "N3",
-        meaningZh: "仅仅一点",
-        explanationZh: "「だけ」限定程度，让语气显得克制，也为下一句的变化留下余韵。",
-        conjugation: null
       }
     ],
+    vocabulary: [],
     omittedElements: ["与昨天相比发生变化的主体「私」被省略"],
     nuance: "短句在下一行完成语义，形成一种小心翼翼承认成长的语气。"
   },
@@ -60,9 +53,9 @@ const analyses: Record<string, LineAnalysis> = {
     grammarPoints: [
       {
         surface: "なれた",
-        pattern: "V可能形 + た",
+        pattern: "V可能形",
         level: "N4",
-        meaningZh: "变得能够……了",
+        meaningZh: "能够……",
         explanationZh: "「なる」的可能形「なれる」使用过去式，表示主观上感到已经出现变化。",
         conjugation: "なる → なれる → なれた"
       },
@@ -74,6 +67,9 @@ const analyses: Record<string, LineAnalysis> = {
         explanationZh: "避免把判断说得过满，表现出不确定但真实的内心感受。",
         conjugation: "気がする → 気がした"
       }
+    ],
+    vocabulary: [
+      { word: "素直", reading: "すなお", partOfSpeech: "形容动词", level: "N3", meaningZh: "坦率，不逞强" }
     ],
     omittedElements: ["主语「私」"],
     nuance: "可能形与「気がした」叠加，使肯定变得柔和，很符合内省式歌词表达。"
@@ -101,6 +97,7 @@ for (const [index, line] of lines.entries()) {
       reading: "",
       literalStructure: "",
       grammarPoints: [],
+      vocabulary: [],
       omittedElements: [],
       nuance: ""
     };
@@ -193,7 +190,6 @@ const demoCandidates: LyricCandidate[] = [
   durationMs: 66_000 + index * 2_200,
   instrumental: false,
   syncType: index === 2 ? "plain" : "line",
-  lines,
   score: Number(score),
   scoreBreakdown: {
     title: 0.96,

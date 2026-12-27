@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { connectSnapshots } from "./snapshotConnection";
-import type { AppSnapshot } from "./types";
+import type { AppSnapshot, MediaState, MediaTick } from "./types";
 
 const snapshot = (generation: number, revision = generation) => ({ generation, revision } as AppSnapshot);
 const flush = async () => { await Promise.resolve(); await Promise.resolve(); };
@@ -92,6 +92,42 @@ describe("snapshot subscription resilience", () => {
     pending.reject(new Error("old failure"));
     await flush();
     expect(error).toHaveBeenLastCalledWith(null);
+    stop();
+  });
+
+  it("applies playback ticks only to the snapshot they belong to", async () => {
+    vi.useFakeTimers();
+    let tick!: (value: MediaTick) => void;
+    const changed = vi.fn();
+    const media = (positionMs: number) => ({ positionMs } as MediaState);
+    const stop = connectSnapshots({
+      subscribe: async () => () => {},
+      subscribeMedia: async (callback) => { tick = callback; return () => {}; },
+      snapshot: async () => snapshot(3, 20)
+    }, changed, vi.fn());
+    await flush();
+    await flush();
+    tick({ generation: 3, revision: 19, media: media(1) });
+    tick({ generation: 2, revision: 20, media: media(2) });
+    expect(changed).toHaveBeenCalledTimes(1);
+    tick({ generation: 3, revision: 20, media: media(3) });
+    expect(changed).toHaveBeenLastCalledWith({ ...snapshot(3, 20), media: media(3) });
+    stop();
+  });
+
+  it("does not refetch a snapshot whose revision is already shown", async () => {
+    vi.useFakeTimers();
+    let current = 1;
+    const fetch = vi.fn(async () => snapshot(1, current));
+    const stop = connectSnapshots({
+      subscribe: async () => () => {}, snapshot: fetch, revision: async () => current
+    }, vi.fn(), vi.fn());
+    await flush();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    current = 2;
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(fetch).toHaveBeenCalledTimes(2);
     stop();
   });
 

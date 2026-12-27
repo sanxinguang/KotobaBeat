@@ -8,6 +8,48 @@ static TIMESTAMP: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]").unwrap());
 static METADATA: Lazy<Regex> = Lazy::new(|| Regex::new(r"^\[(ar|al|ti|by|offset|re|ve):").unwrap());
 
+// Credits need a role followed by a colon, so ordinary lyrics cannot match.
+static CREDIT: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(concat!(
+        r"(?i)^[\s【\[(（]*(?:",
+        r"(?:作|填|原)?[词詞詩](?:[/／・&、\s]*(?:作)?曲)?(?:[/／・&、\s]*[编編]曲)?",
+        r"|(?:作|编|編|原)?曲|作\s+[词詞曲]|[编編]\s+曲",
+        r"|制作人?|製作人?|监制|監製|出品人?|发行|發行|统筹|策划|混音师?|母带(?:工程师?|处理)?",
+        r"|录音师?|錄音師?|和声|和聲|吉他|贝斯|鼓手?|键盘|钢琴|弦乐",
+        r"|lyrics?(?:\s+by)?|lyricist|music(?:\s+by)?|composer|composed\s+by",
+        r"|arrange[rd]?(?:\s+by)?|arrangement|produce[rd](?:\s+by)?",
+        r"|mix(?:ed|ing)?(?:\s+(?:by|engineer))?|master(?:ed|ing)?(?:\s+(?:by|engineer))?",
+        r"|vocals?|guitars?|bass|drums?|keyboards?|piano|strings",
+        r")\s*[:：]"
+    ))
+    .unwrap()
+});
+
+/// Credits and "instrumental" placeholders are shown but are not lyrics: they
+/// must not be translated or make two copies of one recording look different.
+pub fn is_annotation(text: &str) -> bool {
+    CREDIT.is_match(text)
+        || text.contains("纯音乐，请欣赏")
+        || text.contains("此歌曲为没有填词的纯音乐")
+}
+
+fn has_kana(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(c, '\u{3041}'..='\u{3096}' | '\u{30a1}'..='\u{30fa}' | '\u{ff66}'..='\u{ff9d}')
+    })
+}
+
+/// Japanese lyrics practically always contain kana. Requiring a tenth of the
+/// lines keeps mixed songs while ignoring a stray の in a Chinese one.
+pub fn is_japanese(lines: &[LyricLine]) -> bool {
+    let (mut total, mut kana) = (0, 0);
+    for line in lines.iter().filter(|line| !is_annotation(&line.text)) {
+        total += 1;
+        kana += usize::from(has_kana(&line.text));
+    }
+    kana > 0 && kana * 10 >= total
+}
+
 pub fn parse_lrc(input: &str) -> Vec<LyricLine> {
     let mut parsed: Vec<(u64, String)> = Vec::new();
     let mut plain: Vec<String> = Vec::new();
@@ -99,6 +141,48 @@ mod tests {
         assert_eq!(lines[1].start_ms, Some(3_450));
         assert_eq!(lines[2].start_ms, Some(5_678));
         assert_eq!(lines[0].text, "君の声");
+    }
+
+    #[test]
+    fn credits_are_recognized_without_matching_lyrics() {
+        for text in [
+            "作词 : 甲",
+            "作曲：乙",
+            "词：甲",
+            "编曲 : 丙",
+            "作詞・作曲：丁",
+            "词/曲：甲",
+            "詩：甲",
+            "Lyrics by: A",
+            "Composer: B",
+            "纯音乐，请欣赏",
+        ] {
+            assert!(is_annotation(text), "{text}");
+        }
+        for text in [
+            "君の声",
+            "曲がり角で",
+            "詞を書く",
+            "music in the night",
+            "言った：さよなら",
+        ] {
+            assert!(!is_annotation(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn only_japanese_lyrics_qualify_for_translation() {
+        assert!(is_japanese(&parse_lrc(
+            "作词 : 甲\n君の声\nBaby I love you"
+        )));
+        assert!(!is_japanese(&parse_lrc("作词 : あい\n你的声音\n我听见了")));
+        assert!(!is_japanese(&parse_lrc("Hello\nfrom the other side")));
+        let stray = (0..30)
+            .map(|i| format!("第{i}句中文歌词"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!is_japanese(&parse_lrc(&format!("爱の歌\n{stray}"))));
+        assert!(!is_japanese(&[]));
     }
 
     #[test]

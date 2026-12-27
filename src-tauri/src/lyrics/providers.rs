@@ -15,7 +15,11 @@ use strsim::jaro_winkler;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-const USER_AGENT: &str = "KotobaBeat/0.1.0 (personal desktop lyrics client)";
+const USER_AGENT: &str = concat!(
+    "KotobaBeat/",
+    env!("CARGO_PKG_VERSION"),
+    " (personal desktop lyrics client)"
+);
 const FIRST_PASS_BUDGET: Duration = Duration::from_millis(4_500);
 const FALLBACK_BUDGET: Duration = Duration::from_secs(6);
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
@@ -112,41 +116,16 @@ async fn search_netease_artwork(client: Client, track: TrackIdentity) -> Option<
 }
 
 async fn search_qq_artwork(client: Client, track: TrackIdentity) -> Option<ArtworkHit> {
-    let query = format!("{} {}", track.title, track.artist);
-    let payload = fetch_json(
-        client
-            .get("https://c.y.qq.com/soso/fcgi-bin/client_search_cp")
-            .header(header::REFERER, "https://y.qq.com/")
-            .query(&[
-                ("w", query.as_str()),
-                ("format", "json"),
-                ("p", "1"),
-                ("n", "8"),
-            ]),
-        Instant::now() + Duration::from_secs(5),
-    )
-    .await
-    .ok()?;
-    payload
-        .pointer("/data/song/list")
-        .and_then(Value::as_array)?
+    let deadline = Instant::now() + Duration::from_secs(5);
+    qq_songs(&client, &track, &Endpoints::default(), deadline)
+        .await
+        .ok()?
         .iter()
+        .filter_map(|song| candidate_metadata(Provider::Qq, song))
         .filter_map(|song| {
-            let title = song.get("songname").and_then(Value::as_str)?;
-            let artist = song
-                .get("singer")
-                .and_then(Value::as_array)
-                .and_then(|artists| artists.first())
-                .and_then(|artist| artist.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let album_mid = song
-                .get("albummid")
-                .and_then(Value::as_str)
-                .filter(|mid| !mid.is_empty())?;
             Some(ArtworkHit {
-                url: format!("https://y.gtimg.cn/music/photo_new/T002R800x800M000{album_mid}.jpg"),
-                score: artwork_metadata_score(&track, title, artist),
+                score: artwork_metadata_score(&track, &song.title, &song.artist),
+                url: song.artwork_url?,
                 provider: "qq",
             })
         })
@@ -219,6 +198,7 @@ struct Endpoints {
     netease_search: String,
     netease_lyric: String,
     qq_search: String,
+    qq_detail: String,
     qq_lyric: String,
     musicbrainz: String,
     public_user_agent: Option<String>,
@@ -230,7 +210,8 @@ impl Default for Endpoints {
             lrclib: "https://lrclib.net/api/search".into(),
             netease_search: "https://music.163.com/api/cloudsearch/pc".into(),
             netease_lyric: "https://music.163.com/api/song/lyric".into(),
-            qq_search: "https://c.y.qq.com/soso/fcgi-bin/client_search_cp".into(),
+            qq_search: "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg".into(),
+            qq_detail: "https://u.y.qq.com/cgi-bin/musicu.fcg".into(),
             qq_lyric: "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg".into(),
             musicbrainz: "https://musicbrainz.org/ws/2/recording".into(),
             public_user_agent: contact_user_agent(
@@ -284,7 +265,7 @@ fn contact_user_agent(contact: Option<&str>) -> Option<String> {
     if !valid_url && !valid_email {
         return None;
     }
-    let agent = format!("KotobaBeat/0.1.0 ({contact})");
+    let agent = format!("KotobaBeat/{} ({contact})", env!("CARGO_PKG_VERSION"));
     agent.parse::<header::HeaderValue>().ok()?;
     Some(agent)
 }
@@ -522,6 +503,100 @@ struct LrcLibItem {
     synced_lyrics: Option<String>,
 }
 
+/// QQ's suggestion endpoint finds songs but omits album and duration, which one
+/// batched detail request adds. Songs stay usable for a manual choice without it.
+async fn qq_songs(
+    client: &Client,
+    track: &TrackIdentity,
+    endpoints: &Endpoints,
+    deadline: Instant,
+) -> Result<Vec<Value>> {
+    let mut songs = Vec::new();
+    // Suggestions often match nothing once an artist is appended to a title.
+    let full = format!("{} {}", track.title, track.artist);
+    let mut queries = vec![full.trim(), track.title.trim()];
+    queries.dedup();
+    for query in queries {
+        let request = client
+            .get(&endpoints.qq_search)
+            .header(header::REFERER, "https://y.qq.com/")
+            .query(&[("key", query), ("format", "json")]);
+        let payload = fetch_json(request, deadline).await?;
+        validate_api_code(&payload, 0)?;
+        songs = payload
+            .pointer("/data/song/itemlist")
+            .and_then(Value::as_array)
+            .context("搜索列表格式已变化")?
+            .iter()
+            .take(8)
+            .cloned()
+            .collect();
+        if !songs.is_empty() {
+            break;
+        }
+    }
+    let details: serde_json::Map<_, _> = songs
+        .iter()
+        .enumerate()
+        .filter_map(|(index, song)| {
+            let request = serde_json::json!({
+                "module": "music.pf_song_detail_svr",
+                "method": "get_song_detail_yqq",
+                "param": {"song_mid": song.get("mid")?.as_str()?}
+            });
+            Some((format!("req_{index}"), request))
+        })
+        .collect();
+    if details.is_empty() {
+        return Ok(songs);
+    }
+    let request = client
+        .get(&endpoints.qq_detail)
+        .header(header::REFERER, "https://y.qq.com/")
+        .query(&[
+            ("format", "json"),
+            ("data", Value::Object(details).to_string().as_str()),
+        ]);
+    if let Ok(payload) = fetch_json(request, deadline).await {
+        for (index, song) in songs.iter_mut().enumerate() {
+            let detail = payload.pointer(&format!("/req_{index}/data/track_info"));
+            if let Some(detail) = detail.filter(|detail| detail.get("mid") == song.get("mid")) {
+                *song = detail.clone();
+            }
+        }
+    }
+    Ok(songs)
+}
+
+async fn netease_songs(
+    client: &Client,
+    track: &TrackIdentity,
+    endpoints: &Endpoints,
+    deadline: Instant,
+) -> Result<Vec<Value>> {
+    let query = format!("{} {}", track.title, track.artist);
+    let request = client
+        .get(&endpoints.netease_search)
+        .header(header::REFERER, "https://music.163.com/")
+        .query(&[
+            ("s", query.as_str()),
+            ("type", "1"),
+            ("offset", "0"),
+            ("total", "true"),
+            ("limit", "8"),
+        ]);
+    let payload = fetch_json(request, deadline).await?;
+    validate_api_code(&payload, 200)?;
+    match payload.pointer("/result/songs").and_then(Value::as_array) {
+        Some(songs) => Ok(songs.iter().take(8).cloned().collect()),
+        // The list is omitted when there are no results.
+        None if payload.pointer("/result/songCount").and_then(Value::as_u64) == Some(0) => {
+            Ok(Vec::new())
+        }
+        None => Err(anyhow!("搜索列表格式已变化")),
+    }
+}
+
 async fn search_provider(
     provider: Provider,
     client: &Client,
@@ -602,59 +677,13 @@ async fn search_provider(
         });
     }
 
-    let query = format!("{} {}", track.title, track.artist);
-    let request = match provider {
-        Provider::Netease => client
-            .get(&endpoints.netease_search)
-            .header(header::REFERER, "https://music.163.com/")
-            .query(&[
-                ("s", query.as_str()),
-                ("type", "1"),
-                ("offset", "0"),
-                ("total", "true"),
-                ("limit", "8"),
-            ]),
-        Provider::Qq => client
-            .get(&endpoints.qq_search)
-            .header(header::REFERER, "https://y.qq.com/")
-            .query(&[
-                ("w", query.as_str()),
-                ("format", "json"),
-                ("p", "1"),
-                ("n", "8"),
-            ]),
+    let songs = match provider {
+        Provider::Netease => netease_songs(client, track, endpoints, search_deadline).await?,
+        Provider::Qq => qq_songs(client, track, endpoints, search_deadline).await?,
         Provider::LrcLib => unreachable!(),
-    };
-    let payload = fetch_json(request, search_deadline).await?;
-    validate_api_code(
-        &payload,
-        if matches!(provider, Provider::Netease) {
-            200
-        } else {
-            0
-        },
-    )?;
-    let list_path = if matches!(provider, Provider::Netease) {
-        "/result/songs"
-    } else {
-        "/data/song/list"
-    };
-    // Some providers omit the empty list when songCount/totalnum is zero.
-    let songs = match payload.pointer(list_path).and_then(Value::as_array) {
-        Some(songs) => songs,
-        None if payload.pointer("/result/songCount").and_then(Value::as_u64) == Some(0)
-            || payload
-                .pointer("/data/song/totalnum")
-                .and_then(Value::as_u64)
-                == Some(0) =>
-        {
-            return Ok(SearchOutcome::default())
-        }
-        None => return Err(anyhow!("搜索列表格式已变化")),
     };
     let mut metadata: Vec<_> = songs
         .iter()
-        .take(8)
         .filter_map(|song| candidate_metadata(provider, song))
         .collect();
     if !songs.is_empty() && metadata.is_empty() {
@@ -713,20 +742,20 @@ fn candidate_metadata(provider: Provider, song: &Value) -> Option<LyricCandidate
                 .and_then(Value::as_str)
                 .map(netease_high_resolution_url),
         ),
+        // Either a suggestion (plain-text singer) or a full detail record.
         Provider::Qq => (
-            song.get("songmid")?.as_str()?.to_string(),
-            song.get("songname")?.as_str()?.to_string(),
-            song.get("singer")
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|artist| artist.get("name").and_then(Value::as_str))
-                        .collect::<Vec<_>>()
-                        .join(" / ")
-                })
-                .unwrap_or_default(),
-            song.get("albumname")
+            song.get("mid")?.as_str()?.to_string(),
+            song.get("name")?.as_str()?.to_string(),
+            match song.get("singer") {
+                Some(Value::Array(items)) => items
+                    .iter()
+                    .filter_map(|artist| artist.get("name").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join(" / "),
+                Some(Value::String(name)) => name.clone(),
+                _ => String::new(),
+            },
+            song.pointer("/album/name")
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string(),
@@ -734,7 +763,7 @@ fn candidate_metadata(provider: Provider, song: &Value) -> Option<LyricCandidate
                 .and_then(Value::as_u64)
                 .unwrap_or_default()
                 .saturating_mul(1_000),
-            song.get("albummid")
+            song.pointer("/album/mid")
                 .and_then(Value::as_str)
                 .filter(|mid| !mid.is_empty())
                 .map(|mid| format!("https://y.gtimg.cn/music/photo_new/T002R800x800M000{mid}.jpg")),

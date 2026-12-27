@@ -9,6 +9,19 @@ export function candidateWarningLabels(warnings: readonly string[]): string[] {
   });
 }
 
+/** Shown only where lyrics are missing: which sources failed, if any. */
+export function lyricsSourceHint(snapshot: AppSnapshot): string | null {
+  const notices = snapshot.notices ?? [];
+  const failed = ["网易云", "QQ 音乐", "LRCLIB"].filter((name) => notices.some((notice) =>
+    notice.startsWith(`${name}：`) && !/未配置|部分歌词|已跳过/.test(notice)));
+  const hints = [];
+  if (failed.length) hints.push(`${failed.join("、")}暂时无法使用，可稍后重新匹配。`);
+  if (notices.some((notice) => notice.startsWith("LRCLIB：未配置"))) {
+    hints.push("在设置中填写歌词源联系信息，可启用 LRCLIB。");
+  }
+  return hints.join("") || null;
+}
+
 /** Only problems requiring attention belong in the listening interface. */
 export function playbackAlert(snapshot: AppSnapshot): string | null {
   for (const notice of snapshot.notices ?? []) {

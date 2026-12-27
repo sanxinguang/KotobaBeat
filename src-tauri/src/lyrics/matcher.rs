@@ -1,4 +1,7 @@
-use crate::models::{LyricCandidate, MediaState, ScoreBreakdown, SyncType, TrackIdentity};
+use super::lrc::is_annotation;
+use crate::models::{
+    LyricCandidate, LyricLine, MediaState, ScoreBreakdown, SyncType, TrackIdentity,
+};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use strsim::jaro_winkler;
@@ -292,21 +295,43 @@ pub fn rank_candidates(
     candidates
 }
 
+/// Sørensen–Dice similarity of the sung text. Platforms add different credits,
+/// split lines differently and disagree on the odd character, so a line-by-line
+/// comparison would call two copies of the same recording competitors.
+fn lyric_similarity(left: &[LyricLine], right: &[LyricLine]) -> f64 {
+    fn pairs(lines: &[LyricLine]) -> (std::collections::HashMap<(char, char), usize>, usize) {
+        let text: Vec<char> = lines
+            .iter()
+            .filter(|line| !is_annotation(&line.text))
+            .flat_map(|line| normalize(&line.text).chars().collect::<Vec<_>>())
+            .collect();
+        let mut counts = std::collections::HashMap::new();
+        for pair in text.windows(2) {
+            *counts.entry((pair[0], pair[1])).or_insert(0) += 1;
+        }
+        (counts, text.len().saturating_sub(1))
+    }
+    let (left, left_total) = pairs(left);
+    let (right, right_total) = pairs(right);
+    if left_total + right_total == 0 {
+        return 0.0;
+    }
+    let shared: usize = left
+        .iter()
+        .map(|(pair, count)| (*count).min(right.get(pair).copied().unwrap_or(0)))
+        .sum();
+    2.0 * shared as f64 / (left_total + right_total) as f64
+}
+
 fn same_recording(left: &LyricCandidate, right: &LyricCandidate) -> bool {
-    !left.lines.is_empty()
-        && title_score(&left.title, &right.title) == 1.0
+    title_score(&left.title, &right.title) == 1.0
         && artist_score(&left.artist, &right.artist) == 1.0
         && recording_versions(&left.title, &left.album)
             == recording_versions(&right.title, &right.album)
         && left.duration_ms > 0
         && right.duration_ms > 0
         && left.duration_ms.abs_diff(right.duration_ms) <= 2_000
-        && left.lines.len() == right.lines.len()
-        && left
-            .lines
-            .iter()
-            .zip(&right.lines)
-            .all(|(left, right)| normalize(&left.text) == normalize(&right.text))
+        && lyric_similarity(&left.lines, &right.lines) >= 0.85
 }
 
 pub fn can_auto_select(track: &TrackIdentity, ranked: &[LyricCandidate]) -> bool {
@@ -335,7 +360,6 @@ pub fn can_auto_select(track: &TrackIdentity, ranked: &[LyricCandidate]) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::LyricLine;
 
     fn candidate(title: &str, artist: &str, duration_ms: u64) -> LyricCandidate {
         LyricCandidate {
@@ -460,6 +484,24 @@ mod tests {
         let ranked = rank_candidates(&identity, vec![first, second]);
         assert_eq!(ranked.len(), 2);
         assert!(can_auto_select(&identity, &ranked));
+    }
+
+    #[test]
+    fn credits_and_line_breaks_do_not_turn_one_recording_into_rivals() {
+        let identity = track("架空の歌", "架空歌手");
+        let lines = |raw: &str| crate::lyrics::lrc::parse_lrc(raw);
+        let mut first = matching_candidate(&identity);
+        first.lines = lines("[00:00.00]作词 : 甲\n[00:01.00]作曲 : 乙\n[00:20.00]遠い空を見上げていた\n[00:25.00]君の声が聞こえる\n[02:50.00]風が吹いている");
+        let mut second = first.clone();
+        second.provider = "QQ Music".into();
+        second.lines =
+            lines("[00:20.00]遠い空を見上げていた 君の声が聞こえる\n[02:50.00]風が吹いている");
+        let ranked = rank_candidates(&identity, vec![first, second.clone()]);
+        assert!(can_auto_select(&identity, &ranked));
+        let mut other = second;
+        other.lines = lines("[00:20.00]まったく違う言葉を歌う\n[02:50.00]別の物語");
+        let ranked = rank_candidates(&identity, vec![ranked[0].clone(), other]);
+        assert!(!can_auto_select(&identity, &ranked));
     }
 
     #[test]

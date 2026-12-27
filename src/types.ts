@@ -34,7 +34,9 @@ export interface MediaState {
   sampledAtMs: number;
   playbackRate: number;
   status: string;
+  /** Filled in by useSnapshot from a separate request, keyed by coverKey. */
   thumbnailDataUrl?: string | null;
+  coverKey?: string | null;
   timelineAvailable: boolean;
   positionEstimated: boolean;
   capabilities: PlaybackCapabilities;
@@ -88,7 +90,6 @@ export interface LyricCandidate {
   durationMs: number;
   instrumental: boolean;
   syncType: SyncType;
-  lines: LyricLine[];
   score: number;
   scoreBreakdown: ScoreBreakdown;
   warnings: string[];
@@ -116,6 +117,14 @@ export interface GrammarPoint {
   conjugation?: string | null;
 }
 
+export interface VocabularyItem {
+  word: string;
+  reading: string;
+  partOfSpeech: string;
+  level: string;
+  meaningZh: string;
+}
+
 export interface RubySegment {
   text: string;
   reading: string;
@@ -128,6 +137,7 @@ export interface LineAnalysis {
   furigana?: RubySegment[];
   literalStructure: string;
   grammarPoints: GrammarPoint[];
+  vocabulary: VocabularyItem[];
   omittedElements: string[];
   nuance: string;
 }
@@ -159,6 +169,15 @@ export interface AppSnapshot {
   revision?: number;
   selectedSource?: string | null;
   notices?: string[];
+  /** The lyrics are not Japanese, so they were not sent for translation. */
+  analysisSkipped?: boolean;
+}
+
+/** A playback correction within the snapshot identified by `revision`. */
+export interface MediaTick {
+  generation: number;
+  revision: number;
+  media: MediaState;
 }
 
 export type SettingsPatch = Partial<

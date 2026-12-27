@@ -2,6 +2,7 @@ import {
   BookOpenText,
   Check,
   ChevronDown,
+  ClipboardPaste,
   CircleHelp,
   Download,
   Gauge,
@@ -23,7 +24,7 @@ import {
   Square,
   X
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
@@ -46,13 +47,14 @@ import type {
   LyricLine,
   SettingsPatch
 } from "./types";
-import { useSnapshot } from "./useSnapshot";
+import { usePlaybackPosition, useSnapshot } from "./useSnapshot";
+import { readingAddsNothing, type PlaybackAnchor } from "./utils";
 import { RubyText } from "./RubyText";
 import { errorMessage, runAction as safely, useActionError } from "./actionErrors";
 import { isPlaybackShortcut, playerLabel } from "./keyboard";
 import { useDialogFocus } from "./useDialogFocus";
 import { validateProviderContact } from "./providerContact";
-import { candidateWarningLabels, playbackAlert } from "./uiFeedback";
+import { candidateWarningLabels, lyricsSourceHint, playbackAlert } from "./uiFeedback";
 
 const formatTime = (milliseconds: number) => {
   const total = Math.max(0, Math.floor(milliseconds / 1000));
@@ -88,20 +90,46 @@ function Titlebar({ onSettings }: { onSettings: () => void }) {
   );
 }
 
+/** Owns the clock, so progress does not re-render the rest of the window. */
+function PlaybackProgress({
+  playback,
+  durationMs,
+  estimated
+}: {
+  playback: PlaybackAnchor;
+  durationMs: number;
+  estimated: boolean;
+}) {
+  const positionMs = usePlaybackPosition(playback, 250);
+  const progress = durationMs ? (positionMs / durationMs) * 100 : 0;
+  return (
+    <>
+      <div className="progress-track">
+        <span style={{ width: `${Math.min(100, Math.max(0, progress))}%` }} />
+      </div>
+      <div
+        className="time-row"
+        title={estimated ? "估算进度，播放器未提供时间轴" : undefined}
+      >
+        <span>{estimated ? "≈" : ""}{formatTime(positionMs)}</span>
+        <span>{durationMs ? `-${formatTime(Math.max(0, durationMs - positionMs))}` : "--:--"}</span>
+      </div>
+    </>
+  );
+}
+
 function AlbumPanel({
   snapshot,
-  positionMs,
+  playback,
   onRematch
 }: {
   snapshot: AppSnapshot;
-  positionMs: number;
+  playback: PlaybackAnchor;
   onRematch: () => void;
 }) {
   const media = snapshot.media;
-  const progress = media?.durationMs ? (positionMs / media.durationMs) * 100 : 0;
   const playing = media?.status === "playing";
   const capability = media?.capabilities;
-  const estimatedPosition = media?.positionEstimated === true;
 
   return (
     <aside className="album-panel">
@@ -152,24 +180,11 @@ function AlbumPanel({
       </div>
 
       <div className="transport">
-        <div className="progress-track">
-          <span style={{ width: `${Math.min(100, Math.max(0, progress))}%` }} />
-        </div>
-        <div
-          className="time-row"
-          title={
-            estimatedPosition
-              ? "估算进度，播放器未提供时间轴"
-              : undefined
-          }
-        >
-          <span>{estimatedPosition ? "≈" : ""}{formatTime(positionMs)}</span>
-          <span>
-            {media?.durationMs
-              ? `-${formatTime(Math.max(0, media.durationMs - positionMs))}`
-              : "--:--"}
-          </span>
-        </div>
+        <PlaybackProgress
+          playback={playback}
+          durationMs={media?.durationMs ?? 0}
+          estimated={media?.positionEstimated === true}
+        />
         <div className="transport-buttons">
           <button
             disabled={!capability?.canSkipPrevious}
@@ -212,9 +227,57 @@ function AlbumPanel({
   );
 }
 
+function LineGlow({ line, offsetMs, playback }: { line: LyricLine; offsetMs: number; playback: PlaybackAnchor }) {
+  const positionMs = usePlaybackPosition(playback, 100) - offsetMs;
+  const duration = line.endMs != null && line.startMs != null ? line.endMs - line.startMs : 0;
+  const progress = duration > 0 ? Math.min(1, Math.max(0, (positionMs - line.startMs!) / duration)) : 0;
+  return <span className="line-glow" style={{ width: `${progress * 100}%` }} />;
+}
+
+const LyricRow = memo(function LyricRow({
+  line,
+  analysis,
+  distance,
+  selected,
+  furigana,
+  activeRef,
+  onSelect,
+  playback,
+  offsetMs
+}: {
+  line: LyricLine;
+  analysis?: LineAnalysis;
+  /** Lines from the active one, clamped so distant rows need no update. */
+  distance: number;
+  selected: boolean;
+  furigana: boolean;
+  /** The remaining playback props are passed to the active row only. */
+  activeRef?: React.Ref<HTMLButtonElement>;
+  onSelect: (line: LyricLine) => void;
+  playback?: PlaybackAnchor;
+  offsetMs?: number;
+}) {
+  return (
+    <button
+      ref={activeRef}
+      className={`lyric-line ${playback ? "active" : ""} ${selected ? "selected" : ""} ${distance < 0 ? "past" : distance > 0 ? "future" : ""}`}
+      data-depth={Math.abs(distance)}
+      onClick={() => onSelect(line)}
+    >
+      <span className="lyric-original">
+        <RubyText text={line.text} segments={analysis?.furigana} enabled={furigana} />
+        {playback && <LineGlow line={line} offsetMs={offsetMs ?? 0} playback={playback} />}
+      </span>
+      {analysis?.translationZh && (
+        <span className="lyric-translation">{analysis.translationZh}</span>
+      )}
+    </button>
+  );
+});
+
 function LyricsPanel({
   snapshot,
-  positionMs,
+  playback,
   activeLine,
   selectedLine,
   onSelect,
@@ -224,7 +287,7 @@ function LyricsPanel({
   onChooseCandidates
 }: {
   snapshot: AppSnapshot;
-  positionMs: number;
+  playback: PlaybackAnchor;
   activeLine: LyricLine | null;
   selectedLine: LyricLine | null;
   onSelect: (line: LyricLine) => void;
@@ -314,6 +377,7 @@ function LyricsPanel({
 
   if (!lines.length) {
     const busy = ["identifying", "resolving_lyrics"].includes(snapshot.phase);
+    const sourceHint = busy || snapshot.lyrics ? null : lyricsSourceHint(snapshot);
     return (
       <main className="lyrics-panel empty-state">
         <div className={`empty-orbit ${busy ? "is-loading" : ""}`}>
@@ -321,6 +385,7 @@ function LyricsPanel({
         </div>
         <h2>{busy ? "搜索歌词…" : snapshot.lyrics?.instrumental ? "纯音乐" : "暂无歌词"}</h2>
         {snapshot.phase === "error" && <p role="alert">{snapshot.message}</p>}
+        {sourceHint && <p className="muted-copy">{sourceHint}</p>}
         {!busy && (
           <div className="empty-actions">
             {!!snapshot.candidates.length && <button className="primary" onClick={onChooseCandidates}><ListMusic size={16} /> 选择候选</button>}
@@ -337,6 +402,8 @@ function LyricsPanel({
       <div className="lyrics-header">
         <div>
           <span className="provider-pill">{snapshot.lyrics?.provider}</span>
+          <button className="lyrics-replace" onClick={onImport} title="导入 LRC 替换当前歌词" aria-label="导入 LRC 替换当前歌词"><Import size={13} /> 导入</button>
+          <button className="lyrics-replace" onClick={onPaste} title="粘贴歌词替换当前歌词" aria-label="粘贴歌词替换当前歌词"><ClipboardPaste size={13} /> 粘贴</button>
         </div>
         <div className="sync-adjuster">
           <button
@@ -359,32 +426,20 @@ function LyricsPanel({
       <div className={`lyrics-scroll ${snapshot.settings.lyricsFuriganaEnabled ? "with-furigana" : ""}`} ref={scrollRef}>
         <div className="lyrics-spacer" />
         {lines.map((line, index) => {
-          const analysis = snapshot.analyses[line.id];
           const active = activeLine?.id === line.id;
-          const selected = selectedLine?.id === line.id;
-          const distance = activeIndex < 0 ? 0 : index - activeIndex;
-          const depth = Math.min(4, Math.abs(distance));
-          const adjustedPosition = positionMs - (snapshot.lyrics?.offsetMs ?? 0);
-          const elapsed = line.startMs == null ? 0 : adjustedPosition - line.startMs;
-          const duration =
-            line.endMs != null && line.startMs != null ? line.endMs - line.startMs : 0;
-          const lineProgress = active && duration > 0 ? Math.min(1, Math.max(0, elapsed / duration)) : 0;
           return (
-            <button
+            <LyricRow
               key={line.id}
-              ref={active ? activeRef : undefined}
-              className={`lyric-line ${active ? "active" : ""} ${selected ? "selected" : ""} ${distance < 0 ? "past" : distance > 0 ? "future" : ""}`}
-              data-depth={depth}
-              onClick={() => onSelect(line)}
-            >
-              <span className="lyric-original">
-                <RubyText text={line.text} segments={analysis?.furigana} enabled={snapshot.settings.lyricsFuriganaEnabled} />
-                {active && <span className="line-glow" style={{ width: `${lineProgress * 100}%` }} />}
-              </span>
-              {analysis?.translationZh && (
-                <span className="lyric-translation">{analysis.translationZh}</span>
-              )}
-            </button>
+              line={line}
+              analysis={snapshot.analyses[line.id]}
+              distance={activeIndex < 0 ? 0 : Math.max(-4, Math.min(4, index - activeIndex))}
+              selected={selectedLine?.id === line.id}
+              furigana={snapshot.settings.lyricsFuriganaEnabled}
+              onSelect={onSelect}
+              activeRef={active ? activeRef : undefined}
+              playback={active ? playback : undefined}
+              offsetMs={active ? snapshot.lyrics?.offsetMs : undefined}
+            />
           );
         })}
         <div className="lyrics-spacer bottom" />
@@ -416,6 +471,14 @@ function GrammarPanel({
       {!line ? (
         <div className="grammar-placeholder">
           <BookOpenText size={32} />
+        </div>
+      ) : !analysis && snapshot.phase === "ready" ? (
+        <div className="grammar-placeholder">
+          <Languages size={32} />
+          <p>{snapshot.analysisSkipped ? "不是日语歌词，未自动翻译" : "这一行无需解析"}</p>
+          {snapshot.analysisSkipped && (
+            <button className="primary" onClick={() => safely(commands.retryAnalysis)}><Sparkles size={15} /> 仍要翻译</button>
+          )}
         </div>
       ) : !analysis ? (
         <div className="grammar-placeholder">
@@ -463,6 +526,25 @@ function GrammarPanel({
                   {point.conjugation && <code>{point.conjugation}</code>}
                 </article>
               ))}
+          </section>}
+
+          {analysis.vocabulary.length > 0 && <section className="vocabulary-list">
+            <div className="section-title">
+              <span>词汇</span>
+            </div>
+            <ul>
+              {analysis.vocabulary.map((item) => (
+                <li key={item.word}>
+                  <span className={`level-tag level-${item.level.toLowerCase()}`}>{item.level}</span>
+                  <div>
+                    <strong lang="ja">{item.word}</strong>
+                    {item.reading && !readingAddsNothing(item.word, item.reading) && <span className="word-reading" lang="ja">{item.reading}</span>}
+                    {item.partOfSpeech && <span className="word-class">{item.partOfSpeech}</span>}
+                    <p>{item.meaningZh}</p>
+                  </div>
+                </li>
+              ))}
+            </ul>
           </section>}
 
           {analysis.omittedElements.length > 0 && (
@@ -861,7 +943,7 @@ function SettingsDrawer({
             <Toggle label="开机时启动" checked={autostart} disabled={autostartPending} onChange={changeAutostart} />
           </SettingRow>
         </section>
-        <p className="about-copy">KotobaBeat 0.1.0</p>
+        <p className="about-copy">KotobaBeat 0.2.0</p>
       </aside>
     </div>
   );
@@ -883,7 +965,7 @@ function SettingRow({
 }
 
 export default function App() {
-  const { snapshot, setSnapshot, positionMs, activeLine, connectionError } = useSnapshot();
+  const { snapshot, setSnapshot, playback, activeLine, connectionError } = useSnapshot();
   const { actionError, dismissActionError } = useActionError();
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -893,7 +975,7 @@ export default function App() {
   const trackKey = snapshot.media
     ? JSON.stringify([snapshot.media.sessionId, snapshot.media.title, snapshot.media.artist, snapshot.media.album])
     : "";
-  const candidateOpen = candidateRequest === trackKey && snapshot.phase === "candidate_required" && snapshot.candidates.length > 0;
+  const candidateOpen = candidateRequest === trackKey && snapshot.candidates.length > 0;
   const alertText = actionError || connectionError || playbackAlert(snapshot);
 
   const selectedLine = useMemo(
@@ -951,15 +1033,14 @@ export default function App() {
     return () => window.removeEventListener("keydown", handler);
   }, [settingsOpen, pasteOpen, candidateOpen]);
 
-  const selectLine = (line: LyricLine) => {
+  const canSeek = snapshot.media?.capabilities.canSeek === true;
+  const offsetMs = snapshot.lyrics?.offsetMs ?? 0;
+  const selectLine = useCallback((line: LyricLine) => {
     setSelectedId(line.id);
-    if (
-      line.startMs != null &&
-      snapshot.media?.capabilities.canSeek
-    ) {
-      void safely(() => commands.seek(Math.max(0, line.startMs! + (snapshot.lyrics?.offsetMs ?? 0))));
+    if (line.startMs != null && canSeek) {
+      void safely(() => commands.seek(Math.max(0, line.startMs! + offsetMs)));
     }
-  };
+  }, [canSeek, offsetMs]);
 
   const importFile = () =>
     safely(async () => {
@@ -972,7 +1053,7 @@ export default function App() {
 
   return (
     <div
-      className={`app-shell ${snapshot.settings.reduceMotion ? "reduce-motion" : ""} ${snapshot.settings.ambientMotionEnabled ? "ambient-motion" : "ambient-static"}`}
+      className={`app-shell ${snapshot.settings.reduceMotion ? "reduce-motion" : ""} ${snapshot.settings.ambientMotionEnabled ? "ambient-motion" : "ambient-static"} ${playback.playing ? "" : "playback-idle"}`}
       style={
         {
           "--cover-image": cover ? `url("${cover}")` : "none",
@@ -994,7 +1075,7 @@ export default function App() {
       <div className="ambient-noise" />
       <Titlebar onSettings={() => setSettingsOpen(true)} />
       <div className="main-grid">
-        <AlbumPanel snapshot={snapshot} positionMs={positionMs} onRematch={() => {
+        <AlbumPanel snapshot={snapshot} playback={playback} onRematch={() => {
           setCandidateRequest(null);
           void safely(commands.refresh).then((success) => {
             if (success) setCandidateRequest(trackKey);
@@ -1002,7 +1083,7 @@ export default function App() {
         }} />
         <LyricsPanel
           snapshot={snapshot}
-          positionMs={positionMs}
+          playback={playback}
           activeLine={activeLine}
           selectedLine={selectedLine}
           onSelect={selectLine}

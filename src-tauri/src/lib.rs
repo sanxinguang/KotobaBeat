@@ -10,13 +10,13 @@ mod workflow;
 use crate::{
     db::Database,
     lyrics::{
-        lrc::parse_lrc,
+        lrc::{is_annotation, is_japanese, parse_lrc},
         matcher::{can_auto_select, identity_from_media, rank_candidates},
         providers,
     },
     models::{
-        AppPhase, AppSnapshot, LyricCandidate, LyricsDocument, PublicSettings, SettingsPatch,
-        SyncType,
+        AppPhase, AppSnapshot, LineAnalysis, LyricCandidate, LyricsDocument, MediaState, MediaTick,
+        PublicSettings, SettingsPatch, SyncType,
     },
 };
 use anyhow::{Context, Result};
@@ -49,6 +49,11 @@ pub struct AppState {
     resolution_cancel: tokio::sync::watch::Sender<u64>,
     media_poll: tokio::sync::Mutex<()>,
     last_media_sample: Mutex<Option<Instant>>,
+    /// What the UI is extrapolating from. Also held while emitting, so updates
+    /// from different tasks reach the UI in the order they were taken.
+    last_sent_media: Mutex<Option<MediaState>>,
+    cover_changed: Arc<AtomicBool>,
+    track_started: Mutex<Option<Instant>>,
     runtime_notices: Vec<String>,
 }
 
@@ -59,7 +64,11 @@ impl AppState {
         runtime_notices: Vec<String>,
     ) -> Result<Self> {
         let client = Client::builder()
-            .user_agent("KotobaBeat/0.1.0 (personal Windows lyrics companion)")
+            .user_agent(concat!(
+                "KotobaBeat/",
+                env!("CARGO_PKG_VERSION"),
+                " (personal Windows lyrics companion)"
+            ))
             .connect_timeout(Duration::from_secs(4))
             .timeout(Duration::from_secs(15))
             .build()?;
@@ -91,14 +100,33 @@ impl AppState {
             resolution_cancel: tokio::sync::watch::channel(0).0,
             media_poll: tokio::sync::Mutex::new(()),
             last_media_sample: Mutex::new(None),
+            last_sent_media: Mutex::new(None),
+            cover_changed: Arc::new(AtomicBool::new(true)),
+            track_started: Mutex::new(None),
             runtime_notices,
         })
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_snapshot(state: State<'_, AppState>) -> AppSnapshot {
     state.snapshot.read().expect("snapshot poisoned").clone()
+}
+
+/// Lets the UI's watchdog skip fetching a snapshot it already has.
+#[tauri::command]
+fn get_revision(state: State<'_, AppState>) -> u64 {
+    state.snapshot.read().expect("snapshot poisoned").revision
+}
+
+/// `None` when the cover changed again; a newer key is then on its way.
+#[tauri::command(async)]
+fn get_cover(state: State<'_, AppState>, key: String) -> Option<String> {
+    let snapshot = state.snapshot.read().expect("snapshot poisoned");
+    let media = snapshot.media.as_ref()?;
+    (media.cover_key.as_ref() == Some(&key))
+        .then(|| media.thumbnail_data_url.clone())
+        .flatten()
 }
 
 #[tauri::command]
@@ -390,7 +418,7 @@ async fn save_deepseek_key(
             .map_err(error_string)?;
     }
     emit_snapshot(&app);
-    start_analysis_if_possible(&app).map_err(error_string)
+    start_analysis_if_possible(&app, false).map_err(error_string)
 }
 
 #[tauri::command]
@@ -421,7 +449,8 @@ fn clear_deepseek_key(
 
 #[tauri::command]
 async fn retry_analysis(app: AppHandle) -> std::result::Result<(), String> {
-    start_analysis_if_possible(&app).map_err(error_string)
+    // An explicit request also translates lyrics that do not look Japanese.
+    start_analysis_if_possible(&app, true).map_err(error_string)
 }
 
 #[tauri::command]
@@ -463,7 +492,7 @@ fn update_settings(
         }
     }
     if analysis_changed {
-        start_analysis_if_possible(&app).map_err(error_string)?;
+        start_analysis_if_possible(&app, false).map_err(error_string)?;
     }
     if monitoring_changed && settings.monitoring_enabled {
         // Force a fresh media identity on the next poll, including the same song.
@@ -508,47 +537,69 @@ async fn poll_media_once(app: &AppHandle) -> Result<()> {
         .read()
         .expect("session lock poisoned")
         .clone();
-    let (sessions, mut media) = tokio::time::timeout(
+    // Players often publish the new title before its cover, so keep reading the
+    // image briefly after a track change even without a change event.
+    let new_track = state
+        .track_started
+        .lock()
+        .expect("clock lock poisoned")
+        .is_none_or(|started| started.elapsed() < Duration::from_secs(10));
+    let read_cover = state.cover_changed.swap(false, Ordering::AcqRel) || new_track;
+    let known = if read_cover {
+        None
+    } else {
+        let snapshot = state.snapshot.read().expect("snapshot poisoned");
+        snapshot.media.clone()
+    };
+    let reading = tokio::time::timeout(
         Duration::from_secs(4),
-        media::read_media(selected.as_deref()),
+        media::read_media(selected.as_deref(), known.as_ref()),
     )
     .await
-    .context("Windows 媒体读取超时")??;
+    .context("Windows 媒体读取超时")
+    .and_then(|result| result);
+    let (sessions, mut media) = match reading {
+        Ok(reading) => reading,
+        Err(error) => {
+            if read_cover {
+                state.cover_changed.store(true, Ordering::Release);
+            }
+            return Err(error);
+        }
+    };
     if *state.selected_source.read().expect("session lock poisoned") != selected {
         return Ok(());
     }
-    if !state
-        .snapshot
-        .read()
-        .expect("snapshot poisoned")
-        .settings
-        .monitoring_enabled
-    {
-        return Ok(());
-    }
-    let (previous_media, preserve_resolved_artwork) = {
-        let snapshot = state.snapshot.read().expect("snapshot poisoned");
-        (
-            snapshot.media.clone(),
-            snapshot
+    let (changed, new_track) = {
+        let mut snapshot = state.snapshot.write().expect("snapshot poisoned");
+        if !snapshot.settings.monitoring_enabled {
+            return Ok(());
+        }
+        let elapsed_ms = state
+            .last_media_sample
+            .lock()
+            .expect("clock lock poisoned")
+            .replace(Instant::now())
+            .map(|previous| previous.elapsed().as_millis().min(u64::MAX as u128) as u64);
+        let previous = snapshot.media.take();
+        if let (Some(current), Some(previous)) = (media.as_mut(), previous.as_ref()) {
+            let preserve_resolved_artwork = snapshot
                 .lyrics
                 .as_ref()
-                .is_some_and(|lyrics| lyrics.artwork_url.is_some()),
-        )
-    };
-    let elapsed_ms = state
-        .last_media_sample
-        .lock()
-        .expect("clock lock poisoned")
-        .replace(Instant::now())
-        .map(|previous| previous.elapsed().as_millis().min(u64::MAX as u128) as u64);
-    if let (Some(current), Some(previous)) = (media.as_mut(), previous_media.as_ref()) {
-        merge_media_fields(current, previous, preserve_resolved_artwork, elapsed_ms);
-    }
-    let previous_signature = previous_media.as_ref().map(|value| value.track_signature());
-    let new_signature = media.as_ref().map(|value| value.track_signature());
-    {
-        let mut snapshot = state.snapshot.write().expect("snapshot poisoned");
+                .is_some_and(|lyrics| lyrics.artwork_url.is_some());
+            merge_media_fields(current, previous, preserve_resolved_artwork, elapsed_ms);
+        }
+        if let Some(current) = media.as_mut() {
+            current.refresh_cover_key();
+        }
+        let signature = media.as_ref().map(MediaState::track_signature);
+        let new_track =
+            signature.is_some() && signature != previous.as_ref().map(MediaState::track_signature);
+        let notices = snapshot.notices.clone();
+        let message = snapshot.message.clone();
+        let mut changed = previous.is_some() != media.is_some()
+            || snapshot.selected_source != selected
+            || snapshot.sessions != sessions;
         snapshot.selected_source = selected.clone();
         snapshot
             .notices
@@ -556,21 +607,31 @@ async fn poll_media_once(app: &AppHandle) -> Result<()> {
         snapshot.sessions = sessions;
         snapshot.media = media.clone();
         if media.is_none() {
-            if previous_media.is_some() {
+            if previous.is_some() {
                 snapshot.generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
                 cancel_resolution_and_analysis(&state);
             }
+            changed |= snapshot.phase != AppPhase::NoSession || snapshot.lyrics.is_some();
             snapshot.phase = AppPhase::NoSession;
             snapshot.message = Some(media::no_session_message(selected.is_some()).into());
             snapshot.notices.clear();
             snapshot.lyrics = None;
             snapshot.candidates.clear();
             snapshot.analyses.clear();
+            snapshot.analyses_profile = None;
+            snapshot.analysis_skipped = false;
         }
-    }
-    emit_snapshot(app);
-    if new_signature.is_some() && new_signature != previous_signature {
-        start_resolution(app, media.expect("signature requires media"), false);
+        restore_runtime_notices(&mut snapshot, &state.runtime_notices);
+        changed |= snapshot.notices != notices || snapshot.message != message;
+        (changed, new_track)
+    };
+    if new_track {
+        *state.track_started.lock().expect("clock lock poisoned") = Some(Instant::now());
+        start_resolution(app, media.expect("a new track has media"), false);
+    } else if changed {
+        emit_snapshot(app);
+    } else {
+        emit_media_if_needed(app);
     }
     Ok(())
 }
@@ -816,6 +877,8 @@ fn start_resolution(app: &AppHandle, media: crate::models::MediaState, force: bo
         if !force {
             snapshot.lyrics = None;
             snapshot.analyses.clear();
+            snapshot.analyses_profile = None;
+            snapshot.analysis_skipped = false;
         }
         snapshot.candidates.clear();
         (generation, state.resolution_cancel.subscribe())
@@ -846,12 +909,13 @@ async fn resolve_track(
     let cached_document = state.database.lyrics_for_track(&track_key)?;
     if let Some(document) = cached_document.clone().filter(|_| !force) {
         let artwork_url = document.artwork_url.clone();
-        install_document(&app, generation, document)?;
+        let loaded = load_analyses(&state, &document)?;
+        install_document(&app, generation, document, loaded);
         if artwork_url.is_none() {
             start_platform_artwork_lookup(&app, generation, track.clone());
         }
         start_artwork_fetch(&app, generation, artwork_url, true);
-        start_analysis_if_possible(&app)?;
+        start_analysis_if_possible(&app, false)?;
         return Ok(());
     }
 
@@ -907,7 +971,8 @@ async fn resolve_track(
     install_candidate_media_fallbacks(&app, generation, &ranked);
     if ranked.is_empty() {
         if let Some(document) = cached_document {
-            install_document(&app, generation, document)?;
+            let loaded = load_analyses(&state, &document)?;
+            install_document(&app, generation, document, loaded);
             {
                 let mut snapshot = state.snapshot.write().expect("snapshot poisoned");
                 if snapshot.generation != generation {
@@ -917,7 +982,7 @@ async fn resolve_track(
                     .notices
                     .push("重新检索未获得可用结果，已保留上次确认的歌词和解析。".into());
             }
-            start_analysis_if_possible(&app)?;
+            start_analysis_if_possible(&app, false)?;
             emit_snapshot(&app);
             return Ok(());
         }
@@ -931,7 +996,9 @@ async fn resolve_track(
         emit_snapshot(&app);
         return Ok(());
     }
-    if can_auto_select(&track, &ranked) {
+    // Asking for a rematch means the current choice is in doubt: always offer the
+    // alternatives instead of silently picking the same (or replacing an import).
+    if !force && can_auto_select(&track, &ranked) {
         apply_candidate(&app, &state, generation, &track_key, ranked[0].clone()).await?;
     } else {
         let viable = ranked.into_iter().take(8).collect::<Vec<_>>();
@@ -942,8 +1009,13 @@ async fn resolve_track(
         snapshot.candidates = viable;
         snapshot.phase = AppPhase::CandidateRequired;
         snapshot.message = None;
+        let keeps_lyrics = snapshot.lyrics.is_some();
         drop(snapshot);
         emit_snapshot(&app);
+        if keeps_lyrics {
+            // The search interrupted it, and the choice may well be dismissed.
+            start_analysis_if_possible(&app, false)?;
+        }
     }
     Ok(())
 }
@@ -1058,67 +1130,112 @@ async fn apply_candidate(
         lines: candidate.lines,
         artwork_url: candidate.artwork_url,
     };
+    // Loading also promotes legacy rows, which must precede replacing their
+    // source document.
+    let loaded = load_analyses(state, &document)?;
     {
         let snapshot = state.snapshot.read().expect("snapshot poisoned");
         if snapshot.generation != generation {
             return Ok(());
         }
-        // Promote legacy random-ID rows before replacing their source document.
-        state.database.load_document_analyses(
-            &document,
-            &snapshot.settings.deepseek_model,
-            &snapshot.settings.learning_level,
-        )?;
         state.database.save_lyrics(track_key, &document)?;
     }
     let artwork_url = document.artwork_url.clone();
-    install_document(app, generation, document)?;
+    install_document(app, generation, document, loaded);
     if artwork_url.is_none() {
         start_platform_artwork_lookup(app, generation, identity_from_media(&media));
     }
     start_artwork_fetch(app, generation, artwork_url, true);
-    start_analysis_if_possible(app)
+    start_analysis_if_possible(app, false)
 }
 
-fn install_document(app: &AppHandle, generation: u64, document: LyricsDocument) -> Result<()> {
+/// Cached rows together with the document, model and level they belong to.
+struct LoadedAnalyses {
+    profile: (String, String, String),
+    rows: HashMap<String, LineAnalysis>,
+}
+
+/// Reads the database without holding the snapshot lock.
+fn load_analyses(state: &AppState, document: &LyricsDocument) -> Result<LoadedAnalyses> {
+    let (model, level) = {
+        let snapshot = state.snapshot.read().expect("snapshot poisoned");
+        (
+            snapshot.settings.deepseek_model.clone(),
+            snapshot.settings.learning_level.clone(),
+        )
+    };
+    let rows = state
+        .database
+        .load_document_analyses(document, &model, &level)?
+        .into_iter()
+        .map(|analysis| (analysis.line_id.clone(), analysis))
+        .collect();
+    Ok(LoadedAnalyses {
+        profile: (document.cache_key.clone(), model, level),
+        rows,
+    })
+}
+
+fn install_document(
+    app: &AppHandle,
+    generation: u64,
+    document: LyricsDocument,
+    loaded: LoadedAnalyses,
+) {
     let state = app.state::<AppState>();
     let mut snapshot = state.snapshot.write().expect("snapshot poisoned");
     if snapshot.generation != generation {
-        return Ok(());
+        return;
     }
     state
         .analysis_cancel
         .send_modify(|value| *value = value.wrapping_add(1));
-    let mut analyses = HashMap::new();
-    let model = snapshot.settings.deepseek_model.clone();
-    let level = snapshot.settings.learning_level.clone();
-    for analysis in state
-        .database
-        .load_document_analyses(&document, &model, &level)?
-    {
-        analyses.insert(analysis.line_id.clone(), analysis);
-    }
     snapshot.lyrics = Some(document);
     snapshot.candidates.clear();
-    snapshot.analyses = analyses;
-    snapshot.phase = if snapshot.settings.has_api_key {
-        AppPhase::Analyzing
-    } else {
-        AppPhase::LyricsOnly
-    };
-    snapshot.message = if snapshot.settings.has_api_key {
-        Some("正在生成中文翻译与语法知识…".into())
-    } else {
-        Some("歌词已同步；添加 API Key 后生成翻译与语法".into())
-    };
+    snapshot.analyses = loaded.rows;
+    snapshot.analyses_profile = Some(loaded.profile);
+    snapshot.analysis_skipped = false;
+    snapshot.phase = AppPhase::LyricsOnly;
+    snapshot.message = None;
     drop(snapshot);
     emit_snapshot(app);
+}
+
+fn current_profile(snapshot: &AppSnapshot) -> Option<(String, String, String)> {
+    Some((
+        snapshot.lyrics.as_ref()?.cache_key.clone(),
+        snapshot.settings.deepseek_model.clone(),
+        snapshot.settings.learning_level.clone(),
+    ))
+}
+
+/// Reload cached rows only if the model, level or document changed since.
+fn ensure_analyses_loaded(state: &AppState) -> Result<()> {
+    let document = {
+        let snapshot = state.snapshot.read().expect("snapshot poisoned");
+        if snapshot.analyses_profile == current_profile(&snapshot) {
+            return Ok(());
+        }
+        snapshot.lyrics.clone()
+    };
+    let Some(document) = document else {
+        return Ok(());
+    };
+    let loaded = load_analyses(state, &document)?;
+    let mut snapshot = state.snapshot.write().expect("snapshot poisoned");
+    // Whoever changed the profile meanwhile starts its own analysis afterwards.
+    if Some(&loaded.profile) == current_profile(&snapshot).as_ref() {
+        snapshot.analyses = loaded.rows;
+        snapshot.analyses_profile = Some(loaded.profile);
+    }
     Ok(())
 }
 
-fn start_analysis_if_possible(app: &AppHandle) -> Result<()> {
+/// `force` is an explicit user request, which overrides the language check.
+fn start_analysis_if_possible(app: &AppHandle, force: bool) -> Result<()> {
     let state = app.state::<AppState>();
-    let (document, media, settings, stamp, mut cancellation) = {
+    ensure_analyses_loaded(&state)?;
+    let (document, position_ms, settings, stamp, mut cancellation) = {
         let mut snapshot = state.snapshot.write().expect("snapshot poisoned");
         state
             .analysis_cancel
@@ -1126,25 +1243,20 @@ fn start_analysis_if_possible(app: &AppHandle) -> Result<()> {
         let Some(document) = snapshot.lyrics.clone() else {
             return Ok(());
         };
-        let Some(media) = snapshot.media.clone() else {
+        let Some(position_ms) = snapshot.media.as_ref().map(|media| media.position_ms) else {
             return Ok(());
         };
         let settings = snapshot.settings.clone();
-        snapshot.analyses = state
-            .database
-            .load_document_analyses(
-                &document,
-                &settings.deepseek_model,
-                &settings.learning_level,
-            )?
-            .into_iter()
-            .map(|analysis| (analysis.line_id.clone(), analysis))
-            .collect();
+        snapshot.analysis_skipped = false;
         if document.instrumental
             || document
                 .lines
                 .iter()
-                .all(|line| snapshot.analyses.contains_key(&line.id))
+                .filter(|line| !is_annotation(&line.text))
+                .all(|line| {
+                    let row = snapshot.analyses.get(&line.id);
+                    row.is_some_and(|row| !row.outdated)
+                })
         {
             snapshot.phase = AppPhase::Ready;
             snapshot.message = document.instrumental.then(|| "这是一首纯音乐".into());
@@ -1166,6 +1278,14 @@ fn start_analysis_if_possible(app: &AppHandle) -> Result<()> {
             emit_snapshot(app);
             return Ok(());
         }
+        if !force && !is_japanese(&document.lines) {
+            snapshot.phase = AppPhase::Ready;
+            snapshot.analysis_skipped = true;
+            snapshot.message = Some("歌词不是日语，未自动翻译".into());
+            drop(snapshot);
+            emit_snapshot(app);
+            return Ok(());
+        }
         snapshot.phase = AppPhase::Analyzing;
         snapshot.message = Some("正在生成中文翻译与语法知识…".into());
         let cancellation = state.analysis_cancel.subscribe();
@@ -1176,7 +1296,7 @@ fn start_analysis_if_possible(app: &AppHandle) -> Result<()> {
             model: settings.deepseek_model.clone(),
             level: settings.learning_level.clone(),
         };
-        (document, media, settings, stamp, cancellation)
+        (document, position_ms, settings, stamp, cancellation)
     };
     emit_snapshot(app);
     let handle = app.clone();
@@ -1184,7 +1304,7 @@ fn start_analysis_if_possible(app: &AppHandle) -> Result<()> {
         let result = tokio::select! {
             biased;
             _ = cancellation.changed() => Ok(()),
-            result = run_analysis(&handle, &document, media.position_ms, &settings, &stamp) => result,
+            result = run_analysis(&handle, &document, position_ms, &settings, &stamp) => result,
         };
         if let Err(error) = result {
             let state = handle.state::<AppState>();
@@ -1209,22 +1329,19 @@ async fn run_analysis(
 ) -> Result<()> {
     let state = app.state::<AppState>();
     let api_key = credentials::get_api_key()?.context("无法读取 API Key，请在设置中重新保存")?;
-    let existing = {
+    let done = {
         let snapshot = state.snapshot.read().expect("snapshot poisoned");
         if !stamp.is_current(&snapshot, *state.analysis_cancel.borrow()) {
             return Ok(());
         }
         snapshot
             .analyses
-            .keys()
-            .cloned()
+            .values()
+            .filter(|analysis| !analysis.outdated)
+            .map(|analysis| analysis.line_id.clone())
             .collect::<std::collections::HashSet<_>>()
     };
-    let mut batches = deepseek::prioritized_batches(document, position_ms);
-    for batch in &mut batches {
-        batch.retain(|line_id| !existing.contains(line_id));
-    }
-    batches.retain(|batch| !batch.is_empty());
+    let batches = deepseek::prioritized_batches(document, position_ms, &done);
     if batches.is_empty() {
         let mut snapshot = state.snapshot.write().expect("snapshot poisoned");
         if !stamp.is_current(&snapshot, *state.analysis_cancel.borrow()) {
@@ -1274,7 +1391,7 @@ async fn run_analysis(
         let missing = document
             .lines
             .iter()
-            .filter(|line| !snapshot.analyses.contains_key(&line.id))
+            .filter(|line| !is_annotation(&line.text) && !snapshot.analyses.contains_key(&line.id))
             .count();
         snapshot.phase = if missing == 0 {
             AppPhase::Ready
@@ -1300,21 +1417,19 @@ fn apply_analysis_result(
     analyses: Vec<crate::models::LineAnalysis>,
 ) -> Result<()> {
     let state = app.state::<AppState>();
+    let is_current =
+        |snapshot: &AppSnapshot| stamp.is_current(snapshot, *state.analysis_cancel.borrow());
+    if !is_current(&state.snapshot.read().expect("snapshot poisoned")) {
+        return Ok(());
+    }
+    state
+        .database
+        .save_document_analyses(document, &stamp.model, &stamp.level, &analyses)?;
     let mut snapshot = state.snapshot.write().expect("snapshot poisoned");
-    if !stamp.is_current(&snapshot, *state.analysis_cancel.borrow()) {
+    if !is_current(&snapshot) {
         return Ok(());
     }
     for analysis in analyses {
-        if !document
-            .lines
-            .iter()
-            .any(|line| line.id == analysis.line_id)
-        {
-            continue;
-        }
-        state
-            .database
-            .save_document_analysis(document, &stamp.model, &stamp.level, &analysis)?;
         snapshot.analyses.insert(analysis.line_id.clone(), analysis);
     }
     drop(snapshot);
@@ -1334,28 +1449,67 @@ fn set_error_if_current(app: &AppHandle, generation: u64, message: String) {
     emit_snapshot(app);
 }
 
+fn restore_runtime_notices(snapshot: &mut AppSnapshot, runtime_notices: &[String]) {
+    for notice in runtime_notices {
+        if !snapshot.notices.contains(notice) {
+            snapshot.notices.push(notice.clone());
+        }
+    }
+}
+
 fn emit_snapshot(app: &AppHandle) {
     let state = app.state::<AppState>();
+    let mut sent = state.last_sent_media.lock().expect("emit lock poisoned");
     let snapshot = {
         let mut snapshot = state.snapshot.write().expect("snapshot poisoned");
         snapshot.revision = snapshot.revision.saturating_add(1);
-        for notice in &state.runtime_notices {
-            if !snapshot.notices.contains(notice) {
-                snapshot.notices.push(notice.clone());
-            }
+        restore_runtime_notices(&mut snapshot, &state.runtime_notices);
+        if let Some(media) = snapshot.media.as_mut() {
+            media.refresh_cover_key();
         }
         snapshot.clone()
     };
-    let _ = app.emit("state://snapshot", snapshot);
+    let _ = app.emit("state://snapshot", &snapshot);
+    *sent = snapshot.media;
+}
+
+/// The UI advances the clock itself; only tell it about seeks, pauses, a new
+/// cover and similar changes that it cannot predict.
+fn emit_media_if_needed(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let mut sent = state.last_sent_media.lock().expect("emit lock poisoned");
+    let tick = {
+        let snapshot = state.snapshot.read().expect("snapshot poisoned");
+        let Some(media) = snapshot.media.as_ref() else {
+            return;
+        };
+        if sent
+            .as_ref()
+            .is_some_and(|sent| !media.needs_update_from(sent))
+        {
+            return;
+        }
+        MediaTick {
+            generation: snapshot.generation,
+            revision: snapshot.revision,
+            media: media.clone(),
+        }
+    };
+    let _ = app.emit("state://media", &tick);
+    *sent = Some(tick.media);
 }
 
 async fn monitor_loop(app: AppHandle) {
     let media_changed = Arc::new(tokio::sync::Notify::new());
     let topology_changed = Arc::new(AtomicBool::new(false));
-    let mut watcher =
-        media::MediaEventWatcher::new(Arc::clone(&media_changed), Arc::clone(&topology_changed))
-            .await
-            .ok();
+    let cover_changed = Arc::clone(&app.state::<AppState>().cover_changed);
+    let mut watcher = media::MediaEventWatcher::new(
+        Arc::clone(&media_changed),
+        Arc::clone(&topology_changed),
+        Arc::clone(&cover_changed),
+    )
+    .await
+    .ok();
     let mut watcher_attempt = Instant::now();
 
     loop {
@@ -1369,6 +1523,7 @@ async fn monitor_loop(app: AppHandle) {
             watcher = media::MediaEventWatcher::new(
                 Arc::clone(&media_changed),
                 Arc::clone(&topology_changed),
+                Arc::clone(&cover_changed),
             )
             .await
             .ok();
@@ -1386,10 +1541,14 @@ async fn monitor_loop(app: AppHandle) {
                 let state = app.state::<AppState>();
                 let mut snapshot = state.snapshot.write().expect("snapshot poisoned");
                 let notice = "媒体连接：暂时无法读取 Windows 媒体信息，将自动重试；如持续出现，请重新播放或重启播放器。";
+                // Repeated failures look the same to the user; report them once.
+                let mut changed = false;
                 if !snapshot.notices.iter().any(|item| item == notice) {
                     snapshot.notices.push(notice.into());
+                    changed = true;
                 }
                 if let Some(media) = snapshot.media.as_mut() {
+                    changed |= media.status != "paused";
                     media.status = "paused".into();
                     media.capabilities = Default::default();
                 } else {
@@ -1397,7 +1556,9 @@ async fn monitor_loop(app: AppHandle) {
                     snapshot.message = Some(notice.into());
                 }
                 drop(snapshot);
-                emit_snapshot(&app);
+                if changed {
+                    emit_snapshot(&app);
+                }
             }
         }
         tokio::select! {
@@ -1501,6 +1662,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
+            get_revision,
+            get_cover,
             select_session,
             toggle_play_pause,
             skip_next,

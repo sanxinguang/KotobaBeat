@@ -6,6 +6,9 @@ use std::{
     future::Future,
 };
 
+/// Detailed answers are long, so batches are small and three run at a time.
+const CONCURRENT_REQUESTS: usize = 3;
+
 struct Job {
     ids: Vec<String>,
     retried: bool,
@@ -65,7 +68,7 @@ where
     let mut active = FuturesUnordered::new();
     let mut consecutive_failures = 0;
     loop {
-        while active.len() < 2 {
+        while active.len() < CONCURRENT_REQUESTS {
             let Some(job) = queue.pop_front() else {
                 break;
             };
@@ -161,7 +164,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(*requests.lock().unwrap() <= 4);
+        assert!(*requests.lock().unwrap() <= CONCURRENT_REQUESTS + 2);
         assert!(!errors.is_empty());
     }
 
@@ -191,7 +194,7 @@ mod tests {
                         async move {
                             let _guard = Active(active.clone());
                             active.fetch_add(1, Ordering::SeqCst);
-                            if started.fetch_add(1, Ordering::SeqCst) == 1 {
+                            if started.fetch_add(1, Ordering::SeqCst) + 1 == CONCURRENT_REQUESTS {
                                 ready.notify_one();
                             }
                             std::future::pending::<Result<Vec<LineAnalysis>>>().await
@@ -205,11 +208,11 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(2), ready.notified())
             .await
             .unwrap();
-        assert_eq!(active.load(Ordering::SeqCst), 2);
+        assert_eq!(active.load(Ordering::SeqCst), CONCURRENT_REQUESTS);
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         assert_eq!(active.load(Ordering::SeqCst), 0);
-        assert_eq!(started.load(Ordering::SeqCst), 2);
+        assert_eq!(started.load(Ordering::SeqCst), CONCURRENT_REQUESTS);
     }
 
     #[tokio::test]
@@ -260,7 +263,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(*calls.lock().unwrap() <= 2);
+        assert!(*calls.lock().unwrap() <= CONCURRENT_REQUESTS);
         assert_eq!(errors.len(), 1);
         assert!(errors[0].contains("认证失败"));
     }
